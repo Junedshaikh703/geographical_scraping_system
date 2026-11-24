@@ -121,6 +121,7 @@ function startCampaignPolling(city) {
 // Local application state
 let activeCity = "Bhubaneswar";
 let activeState = "Odisha";
+let activeRunId = "";
 let scopeMode = "location"; // "location" or "all"
 let currentActiveTab = "phone";
 let searchFilterQuery = "";
@@ -157,6 +158,7 @@ function selectPresetCity(city, state, btn) {
   if (stateInput) stateInput.value = state;
   activeCity = city;
   activeState = state;
+  activeRunId = "";
   if (submitCityName) submitCityName.textContent = city;
   updateLocationScopeHeaders();
   loadLocationData();
@@ -174,6 +176,9 @@ function setPresetCategory(cat, btn) {
 
 function setScopeMode(mode) {
   scopeMode = mode;
+  if (mode === "all") {
+    activeRunId = "";
+  }
   if (mode === "location") {
     if (btnScopeLocationOnly) btnScopeLocationOnly.classList.add("active");
     if (btnScopeAllMetros) btnScopeAllMetros.classList.remove("active");
@@ -230,8 +235,11 @@ function updateLocationScopeHeaders() {
 // Load counts and table data for active scope
 async function loadLocationData() {
   const targetCity = scopeMode === "location" ? activeCity : "";
+  const runParam = (scopeMode === "location" && activeRunId) ? `&run_id=${encodeURIComponent(activeRunId)}` : "";
   try {
-    const countUrl = targetCity ? `/api/data/counts?city=${encodeURIComponent(targetCity)}` : `/api/data/counts`;
+    const countUrl = targetCity
+      ? `/api/data/counts?city=${encodeURIComponent(targetCity)}${runParam}`
+      : `/api/data/counts`;
     const res = await fetch(countUrl);
     if (res.ok) {
       const data = await res.json();
@@ -255,17 +263,18 @@ async function fetchTabDataset(tab) {
     resultsContainer.innerHTML = '<div class="status-banner" style="margin-top: 10px;">Loading records for ' + (scopeMode === 'location' ? activeCity : 'all locations') + '...</div>';
   }
   const targetCity = scopeMode === "location" ? activeCity : "";
+  const runParam = (scopeMode === "location" && activeRunId) ? `&run_id=${encodeURIComponent(activeRunId)}` : "";
 
   try {
     if (tab === "phone") {
       const url = targetCity
-        ? `/api/data/phone-leads?city=${encodeURIComponent(targetCity)}&limit=500`
+        ? `/api/data/phone-leads?city=${encodeURIComponent(targetCity)}${runParam}&limit=500`
         : `/api/data/phone-leads?limit=500`;
       const res = await fetch(url);
       cachedPhoneLeads = await res.json();
     } else if (tab === "qualified") {
       const url = targetCity
-        ? `/api/data/qualified?city=${encodeURIComponent(targetCity)}&limit=500`
+        ? `/api/data/qualified?city=${encodeURIComponent(targetCity)}${runParam}&limit=500`
         : `/api/data/qualified?limit=500`;
       const res = await fetch(url);
       cachedQualifiedLeads = await res.json();
@@ -634,6 +643,10 @@ if (form) {
           const errData = await campRes.json().catch(() => ({}));
           throw new Error(errData.detail || "Failed to start campaign");
         }
+        const campStartData = await campRes.json().catch(() => ({}));
+        if (campStartData && campStartData.campaign_id) {
+          activeRunId = campStartData.campaign_id;
+        }
 
         if (statusBox) {
           statusBox.className = "status-banner success";
@@ -682,6 +695,9 @@ if (form) {
       }
 
       const data = await response.json();
+      if (data && data.run_id) {
+        activeRunId = data.run_id;
+      }
       const cityPhoneCount = (data.leads || []).filter(l => l.phone).length;
       const clientElapsedSec = Math.max(0.1, (performance.now() - scrapeStartTime) / 1000);
       const displayDuration = (typeof data.duration_seconds === "number" && data.duration_seconds > 0)

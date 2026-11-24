@@ -21,6 +21,7 @@ from app.services.exporter import export_csv, export_discovery_csv
 from app.services.extraction import extract_business_data
 from app.services.industry_classifier import classify_industry
 from app.services.location_verifier import verify_location
+from app.services.metrics_collector import METRICS_COLLECTOR
 from app.services.persistence import (
     create_research_run,
     get_latest_checkpoint,
@@ -99,6 +100,7 @@ def execute_autonomous_run(
     gateway = PublicWebDiscoveryGateway()
 
     # 2. Stage 2: Generate industry & location discovery queries (focused 4-8 queries per shard)
+    t_q0 = time.perf_counter()
     scaled_queries_count = max(4, min(8, max(4, limit // 10)))
     queries = generate_discovery_queries(
         industry=clean_category,
@@ -108,11 +110,13 @@ def execute_autonomous_run(
         locality=clean_locality,
         max_queries=scaled_queries_count,
     )
+    METRICS_COLLECTOR.record_stage_timing("queries", (time.perf_counter() - t_q0) * 1000.0)
     save_checkpoint(run_id, "queries_generated", checkpoint_data={"query_count": len(queries)})
     if step_callback:
         step_callback({"stage": "queries", "query_count": len(queries)})
 
     # 3. Stage 3 & 4: Discover candidate URLs via generic gateway & policy filtering
+    t_disc0 = time.perf_counter()
     target_max_urls = min(10000, max(limit * 2, limit + 5)) if limit < 50 else min(10000, max(limit + 35, int(limit * 1.5)))
     discovery_kwargs: dict[str, Any] = {
         "max_urls": target_max_urls,
@@ -126,6 +130,7 @@ def execute_autonomous_run(
         discovery_kwargs["exclude_domains"] = exclude_domains
 
     discovered_urls = gateway.run_discovery(queries, **discovery_kwargs)
+    METRICS_COLLECTOR.record_stage_timing("discovery", (time.perf_counter() - t_disc0) * 1000.0)
     if stop_event and stop_event.is_set():
         return {
             "run_id": run_id,
@@ -166,6 +171,7 @@ def execute_autonomous_run(
     completed_crawl_tasks = 0
 
     identified_businesses: list[dict[str, Any]] = []
+    pending_stream_buffer: list[dict[str, Any]] = []
     evaluated_discovery: list[Optional[dict[str, Any]]] = [None for _ in urls_to_crawl]
     stream_lock = threading.Lock()
 
@@ -226,12 +232,14 @@ def execute_autonomous_run(
         titles = crawl_res["page_titles"]
 
         # Stage 6A: Industry Identification
+        t_cls0 = time.perf_counter()
         industry_res = classify_industry(
             company_name=t_init or dom,
             combined_text=combined_text,
             page_titles=titles,
             industry_category=clean_category,
         )
+        METRICS_COLLECTOR.record_stage_timing("classify", (time.perf_counter() - t_cls0) * 1000.0)
         if not industry_res.get("is_match"):
             evaluated_discovery[idx] = {
                 "url": root_url,
@@ -250,6 +258,7 @@ def execute_autonomous_run(
             return
 
         # Stage 6B: Location Verification
+        t_loc0 = time.perf_counter()
         location_res = verify_location(
             city=clean_city,
             state=clean_state,
@@ -257,6 +266,7 @@ def execute_autonomous_run(
             locality=clean_locality,
             crawled_pages=pages,
         )
+        METRICS_COLLECTOR.record_stage_timing("location", (time.perf_counter() - t_loc0) * 1000.0)
         if not location_res.get("verified") and location_res.get("location_type") not in ("headquarters", "branch", "service_area"):
             page_title_lower = (titles[0] if titles else "").lower()
             other_cities = {
@@ -286,6 +296,7 @@ def execute_autonomous_run(
                 return
 
         # Stage 7: Business Data Extraction
+        t_ext0 = time.perf_counter()
         biz_data = extract_business_data(
             root_url=root_url,
             crawled_pages=pages,
@@ -295,6 +306,7 @@ def execute_autonomous_run(
             country=clean_country,
             locality=location_res.get("locality") or clean_locality,
         )
+        METRICS_COLLECTOR.record_stage_timing("extraction", (time.perf_counter() - t_ext0) * 1000.0)
 
         biz_data["industry_subcategory"] = industry_res.get("subcategory", "")
         biz_data["services"] = industry_res.get("services", [])
@@ -320,10 +332,13 @@ def execute_autonomous_run(
             })
 
         # Stage 8 & 9: Validation and 100-Point ICP Scoring
+        t_val0 = time.perf_counter()
         validated_record = validate_lead(biz_data)
         score_val, score_reason = score_lead(validated_record, target_category=clean_category)
+        METRICS_COLLECTOR.record_stage_timing("validation_scoring", (time.perf_counter() - t_val0) * 1000.0)
         validated_record["lead_quality_score"] = score_val
         validated_record["score_reason"] = score_reason
+        validated_record["run_id"] = run_id
 
         ev_list = [ev["evidence_excerpt"] for ev in validated_record.get("evidence_items", []) if ev.get("evidence_excerpt")]
         validated_record["evidence"] = ev_list
@@ -339,14 +354,18 @@ def execute_autonomous_run(
                 1 for b in identified_businesses if (not phone_required or bool(b.get("phone")))
             )
 
-            # Stream newly verified leads to SQLite immediately so UI DB counters climb in real time
+            # Micro-batch stream newly verified leads (every 5 leads) so UI counters climb without 1-by-1 fsync overhead
             if (
-                qualifying_so_far <= limit
+                trigger_type != "campaign_shard"
+                and qualifying_so_far <= limit
                 and not (stop_event and stop_event.is_set())
                 and not any(d in root_url for d in ("example.", "agency1.in"))
             ):
                 if not phone_required or bool(validated_record.get("phone")):
-                    save_companies_batch([validated_record])
+                    pending_stream_buffer.append(validated_record)
+                    if len(pending_stream_buffer) >= 5 or qualifying_so_far >= limit:
+                        save_companies_batch(list(pending_stream_buffer))
+                        pending_stream_buffer.clear()
 
         if step_callback:
             step_callback({
@@ -372,8 +391,12 @@ def execute_autonomous_run(
         }
 
     def _crawl_worker(url: str) -> dict[str, Any]:
-        return crawl_website(url)
+        t_cw0 = time.perf_counter()
+        res = crawl_website(url)
+        METRICS_COLLECTOR.record_stage_timing("crawl_single", (time.perf_counter() - t_cw0) * 1000.0)
+        return res
 
+    t_crawl_phase0 = time.perf_counter()
     concurrency = min(32, max(8, len(urls_to_crawl) // 2)) if urls_to_crawl else 1
     print(f"[orchestrator] Crawling & extracting {len(urls_to_crawl)} websites in parallel (concurrency={concurrency})...", flush=True)
     if concurrency > 1:
@@ -431,6 +454,11 @@ def execute_autonomous_run(
             if qualifying_now >= limit:
                 break
 
+    if pending_stream_buffer and trigger_type != "campaign_shard":
+        save_companies_batch(list(pending_stream_buffer))
+        pending_stream_buffer.clear()
+
+    METRICS_COLLECTOR.record_stage_timing("crawl_and_process_phase", (time.perf_counter() - t_crawl_phase0) * 1000.0)
     evaluated_discovery_clean: list[dict[str, Any]] = [d for d in evaluated_discovery if d is not None]
     evaluated_discovery = evaluated_discovery_clean
 
@@ -475,6 +503,7 @@ def execute_autonomous_run(
             })
 
     # 6. Deduplication and Master Database Persistence (Stage 9)
+    t_dp0 = time.perf_counter()
     # Check existing company names across other cities to eliminate cross-location duplication
     import sqlite3
     from app.config import DATABASE_PATH
@@ -542,26 +571,15 @@ def execute_autonomous_run(
 
     final_leads = canonical_leads[:limit]
 
-    # Only persist directly in standalone runs; campaign shards are persisted after global deduplication
+    # Only persist directly in standalone runs; preserve historical leads using per-run run_id tagging
     if trigger_type != "campaign_shard":
-        is_unit_mock = any(d in str(l.get("website", "")) for l in final_leads for d in ("example.", "agency1.in"))
-        if final_leads and not is_unit_mock:
-            conn_sync = None
-            try:
-                conn_sync = sqlite3.connect(DATABASE_PATH)
-                with conn_sync:
-                    conn_sync.execute(
-                        "DELETE FROM companies WHERE LOWER(city) = LOWER(?) AND LOWER(industry_category) = LOWER(?)",
-                        (clean_city, clean_category),
-                    )
-            except Exception:
-                pass
-            finally:
-                if conn_sync is not None:
-                    conn_sync.close()
+        for lead in final_leads:
+            lead["run_id"] = run_id
         save_companies_batch(final_leads)
+    METRICS_COLLECTOR.record_stage_timing("dedupe_persist", (time.perf_counter() - t_dp0) * 1000.0)
 
     # 7. Stage 10: Structured Export
+    t_exp0 = time.perf_counter()
     clean_city_slug = clean_city.lower().replace(" ", "_")
     clean_cat_slug = clean_category.lower().replace(" ", "_")
     csv_filename = f"{clean_city_slug}_{clean_cat_slug}_leads.csv"
@@ -575,8 +593,10 @@ def execute_autonomous_run(
     # Export all candidate discovery data
     discovery_csv_filename = f"{clean_city_slug}_{clean_cat_slug}_discovery_all.csv"
     discovery_export_path = export_discovery_csv(evaluated_discovery, discovery_csv_filename)
+    METRICS_COLLECTOR.record_stage_timing("export", (time.perf_counter() - t_exp0) * 1000.0)
 
     duration = round(time.monotonic() - start_time, 2)
+    METRICS_COLLECTOR.record_stage_timing("total_run", (time.monotonic() - start_time) * 1000.0)
     update_research_run(
         run_id=run_id,
         execution_status="completed",
@@ -668,6 +688,7 @@ def execute_multi_locality_campaign(
         locality="Multi-Locality",
         trigger_type="campaign",
     )
+    update_research_run(run_id=campaign_id, execution_status="running")
 
     from app.services.query_generator import CITY_LOCALITIES_MAP
     city_lower = clean_city.lower()
@@ -772,6 +793,7 @@ def execute_multi_locality_campaign(
                 "active_message": f"Starting sweep {shard_num}/{len(shards)}: {clean_city} - {shard_loc}...",
             })
 
+        shard_t0 = time.perf_counter()
         try:
             remaining_quota = max(1, target_limit - _get_unique_accumulated_count())
             shard_quota = min(remaining_quota, per_shard_limit)
@@ -791,6 +813,16 @@ def execute_multi_locality_campaign(
                 exclude_domains=campaign_seen_domains,
                 stop_event=stop_event,
             )
+            shard_ms = (time.perf_counter() - shard_t0) * 1000.0
+            METRICS_COLLECTOR.record_campaign_shard(
+                campaign_id=campaign_id,
+                shard=shard_loc,
+                duration_ms=shard_ms,
+                discovered=shard_res.get("discovered", 0),
+                qualified=shard_res.get("qualified", 0),
+                with_phone=shard_res.get("leads_with_phone", 0),
+                status="completed",
+            )
             shard_leads = shard_res.get("leads", [])
             shard_discovery = shard_res.get("discovery_data", [])
             for d_rec in shard_discovery:
@@ -803,11 +835,13 @@ def execute_multi_locality_campaign(
             all_discovery_records.extend(shard_discovery)
             completed_shards_count += 1
 
-            # Progressively persist deduplicated campaign pool so UI DB counters climb live from 0
+            # Progressively persist deduplicated campaign pool tagged with campaign_id so UI counters climb cleanly 0 -> target_limit
             if not any("example." in str(l.get("website", "")) for l in shard_leads):
                 current_pool = campaign_deduper.get_results()
                 if phone_required:
                     current_pool = [r for r in current_pool if bool(r.get("phone"))]
+                for item in current_pool:
+                    item["run_id"] = campaign_id
                 save_companies_batch(current_pool[:target_limit])
 
             qualifying_count = _get_unique_accumulated_count()
@@ -838,6 +872,16 @@ def execute_multi_locality_campaign(
                 break
 
         except Exception as exc:
+            shard_ms = (time.perf_counter() - shard_t0) * 1000.0
+            METRICS_COLLECTOR.record_campaign_shard(
+                campaign_id=campaign_id,
+                shard=shard_loc,
+                duration_ms=shard_ms,
+                discovered=0,
+                qualified=0,
+                with_phone=0,
+                status="failed",
+            )
             print(f"[campaign] Error in shard {shard_loc}: {exc}", flush=True)
             shard_summaries.append({
                 "shard": shard_loc,
@@ -872,25 +916,11 @@ def execute_multi_locality_campaign(
     final_leads = canonical_leads[:target_limit]
     phone_leads = [lead for lead in final_leads if bool(lead.get("phone"))]
 
-    # Synchronize city database records to match the deduplicated final_leads pool (preventing stale/over-limit mismatch)
+    # Persist final deduplicated campaign leads tagged with campaign_id (preserving all historical city leads)
     was_cancelled = bool(stop_event and stop_event.is_set())
-    is_mock_test = is_example_mock or was_cancelled or not all_raw_leads
-    if final_leads and not is_mock_test:
-        conn = None
-        try:
-            conn = sqlite3.connect(DATABASE_PATH)
-            with conn:
-                conn.execute(
-                    "DELETE FROM companies WHERE LOWER(city) = LOWER(?) AND LOWER(industry_category) = LOWER(?)",
-                    (clean_city, clean_category),
-                )
-        except Exception:
-            pass
-        finally:
-            if conn is not None:
-                conn.close()
-        save_companies_batch(final_leads)
-    elif final_leads and not is_example_mock and not was_cancelled:
+    if final_leads and not is_example_mock:
+        for lead in final_leads:
+            lead["run_id"] = campaign_id
         save_companies_batch(final_leads)
 
     # Master Exports
@@ -907,6 +937,16 @@ def execute_multi_locality_campaign(
     discovery_export_path = export_discovery_csv(all_discovery_records, discovery_csv_filename)
 
     duration = round(time.monotonic() - start_time, 2)
+    METRICS_COLLECTOR.record_stage_timing("campaign_total", (time.monotonic() - start_time) * 1000.0)
+    update_research_run(
+        run_id=campaign_id,
+        execution_status="stopped" if was_cancelled else "completed",
+        completed_at=datetime.now(timezone.utc).isoformat(),
+        urls_discovered=len(all_discovery_records),
+        businesses_identified=total_qualified_count,
+        businesses_validated=len(final_leads),
+        export_location=export_path,
+    )
     master_excel = str(DATA_DIR / "companies_leads.xlsx").replace("\\", "/")
 
     # Clean internal underscore keys for public response

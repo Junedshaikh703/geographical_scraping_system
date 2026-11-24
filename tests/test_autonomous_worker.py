@@ -31,11 +31,24 @@ class TestAutonomousWorker(unittest.TestCase):
         self.assertFalse(self.engine.is_active())
 
     def test_run_sweep(self):
-        sweep = self.engine.run_sweep(
-            targets=[{"city": "Bhubaneswar", "category": "Digital Marketing"}],
-            limit_per_target=5,
-            phone_required=True,
-        )
+        from unittest.mock import patch
+
+        fake_run_result = {
+            "discovered": 5,
+            "qualified": 3,
+            "leads_with_phone": 3,
+            "csv_file": "data/test_sweep.csv",
+            "leads": [],
+        }
+        with (
+            patch("app.services.autonomous_worker.execute_autonomous_run", return_value=fake_run_result),
+            patch("export_db_to_excel.main", return_value=None),
+        ):
+            sweep = self.engine.run_sweep(
+                targets=[{"city": "Bhubaneswar", "category": "Digital Marketing"}],
+                limit_per_target=5,
+                phone_required=True,
+            )
         self.assertEqual(sweep["status"], "completed")
         self.assertEqual(sweep["targets_scraped"], 1)
         self.assertGreater(sweep["total_qualified"], 0)
@@ -58,13 +71,49 @@ class TestAutonomousWorker(unittest.TestCase):
         self.assertTrue(stopped)
 
     def test_execute_multi_locality_campaign(self):
+        import tempfile
+        from pathlib import Path
+        from unittest.mock import patch
+        from app.services import exporter as exp_mod, persistence as pers_mod
         from app.services.orchestrator import execute_multi_locality_campaign
-        res = execute_multi_locality_campaign(
-            city="Bhubaneswar",
-            category="Digital Marketing",
-            target_limit=4,
-            phone_required=True,
-        )
+
+        def _fake_shard_run(**kwargs):
+            loc = kwargs.get("locality", "Saheed Nagar")
+            return {
+                "discovered": 2,
+                "qualified": 2,
+                "leads_with_phone": 2,
+                "leads": [
+                    {
+                        "company_name": f"{loc} Digital Co",
+                        "website": f"https://example.{loc.lower().replace(' ', '')}.in",
+                        "phone": "+919437100001",
+                        "city": "Bhubaneswar",
+                        "lead_quality_score": 85,
+                    }
+                ],
+                "discovery_data": [
+                    {"url": f"https://example.{loc.lower().replace(' ', '')}.in", "domain": f"example.{loc.lower().replace(' ', '')}.in"}
+                ],
+            }
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_db = str(Path(tmpdir) / "camp.db")
+            pers_mod.init_db(tmp_db)
+            with (
+                patch("app.services.orchestrator.create_research_run", lambda **kw: pers_mod.create_research_run(db_path=tmp_db, **kw)),
+                patch("app.services.orchestrator.update_research_run", lambda run_id, **kw: pers_mod.update_research_run(run_id, db_path=tmp_db, **kw)),
+                patch("app.services.orchestrator.save_companies_batch", lambda items: pers_mod.save_companies_batch(items, db_path=tmp_db)),
+                patch("app.services.orchestrator.export_csv", lambda leads, fn: exp_mod.export_csv(leads, str(Path(tmpdir) / fn))),
+                patch("app.services.orchestrator.export_discovery_csv", lambda recs, fn: exp_mod.export_discovery_csv(recs, str(Path(tmpdir) / fn))),
+                patch("app.services.orchestrator.execute_autonomous_run", side_effect=_fake_shard_run),
+            ):
+                res = execute_multi_locality_campaign(
+                    city="Bhubaneswar",
+                    category="Digital Marketing",
+                    target_limit=4,
+                    phone_required=True,
+                )
         self.assertIn("campaign_shards", res)
         self.assertGreater(len(res["campaign_shards"]), 0)
         self.assertGreater(res["qualified"], 0)

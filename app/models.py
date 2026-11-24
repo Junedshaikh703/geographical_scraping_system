@@ -41,6 +41,7 @@ class Lead(BaseModel):
 
 
 class ScrapeResponse(BaseModel):
+    run_id: str = ""
     requested_city: str
     requested_category: str
     discovered: int

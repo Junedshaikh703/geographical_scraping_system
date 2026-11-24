@@ -95,8 +95,9 @@ class TestAPIEndpoints(unittest.TestCase):
         self.assertEqual(ctx.exception.status_code, 404)
 
     def test_download_success(self):
-        # Create a small temp CSV
-        test_file = Path("data/test_export.csv")
+        # Create a small temp CSV inside DATA_DIR (cwd-independent)
+        from app.config import DATA_DIR
+        test_file = DATA_DIR / "test_export.csv"
         test_file.write_text("col1,col2\nval1,val2\n", encoding="utf-8")
         try:
             resp = download_csv(str(test_file))
@@ -132,16 +133,27 @@ class TestAPIEndpoints(unittest.TestCase):
         self.assertTrue(any(r["run_id"] == run_id for r in runs))
 
     def test_architecture_endpoints(self):
+        import tempfile
         from app.main import download_architecture_diagram, view_architecture
-        html_resp = view_architecture()
-        self.assertIsInstance(html_resp, FileResponse)
-        self.assertEqual(html_resp.media_type, "text/html")
-        self.assertTrue(Path(html_resp.path).exists())
 
-        svg_resp = download_architecture_diagram()
-        self.assertIsInstance(svg_resp, FileResponse)
-        self.assertEqual(svg_resp.media_type, "image/svg+xml")
-        self.assertTrue(Path(svg_resp.path).exists())
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            (root / "docs").mkdir(parents=True, exist_ok=True)
+            (root / "docs" / "architecture_diagram.html").write_text("<html><body>Arch</body></html>", encoding="utf-8")
+            (root / "architecture_diagram.svg").write_text("<svg></svg>", encoding="utf-8")
+            fake_base = root / "app"
+            fake_base.mkdir(parents=True, exist_ok=True)
+
+            with patch("app.main.BASE_DIR", fake_base):
+                html_resp = view_architecture()
+                self.assertIsInstance(html_resp, FileResponse)
+                self.assertEqual(html_resp.media_type, "text/html")
+                self.assertTrue(Path(html_resp.path).exists())
+
+                svg_resp = download_architecture_diagram()
+                self.assertIsInstance(svg_resp, FileResponse)
+                self.assertEqual(svg_resp.media_type, "image/svg+xml")
+                self.assertTrue(Path(svg_resp.path).exists())
 
 
 

@@ -139,7 +139,58 @@ class TestPhoneExtraction(unittest.TestCase):
 
 class TestPhoneFilteringInOrchestrator(unittest.TestCase):
     def test_phone_required_run(self):
-        res = execute_autonomous_run(city="Bhubaneswar", limit=3, phone_required=True)
+        import os
+        import tempfile
+        from pathlib import Path
+        from unittest.mock import patch
+        from app.services import exporter as exp_mod, persistence as pers_mod
+
+        html = (
+            "<html><head><title>Kalinga Digital Marketing Bhubaneswar</title></head>"
+            "<body><h1>Kalinga Digital</h1><p>SEO, digital marketing, performance marketing agency. "
+            "Head office: Plot 12, Saheed Nagar, Bhubaneswar 751007, Odisha. "
+            "Call +91 94371 22334 | Email hello@kalingadigital.in</p></body></html>"
+        )
+        soup = BeautifulSoup(html, "html.parser")
+        txt = soup.get_text(" ", strip=True)
+
+        def _fake_disc(self, queries, **kw):
+            return [{"url": "https://example.kalingadigital.in", "domain": "example.kalingadigital.in", "query": "dm bhubaneswar", "method": "mock", "title": "Kalinga Digital Bhubaneswar"}]
+
+        def _fake_crawl(url: str, max_pages: int = 3):
+            return {
+                "root_url": url,
+                "domain": "example.kalingadigital.in",
+                "crawled_pages": [{"url": url + "/contact", "page_type": "contact", "title": "Kalinga Digital Marketing Bhubaneswar", "text": txt, "soup": soup}],
+                "status": "completed",
+                "error": "",
+                "combined_text": txt,
+                "page_titles": ["Kalinga Digital Marketing Bhubaneswar"],
+            }
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_db = str(Path(tmpdir) / "phone_filter.db")
+            pers_mod.init_db(tmp_db)
+            with (
+                patch.dict(os.environ, {"GEMINI_API_KEY": ""}),
+                patch("app.config.DATABASE_PATH", tmp_db),
+                patch("app.services.persistence.DATABASE_PATH", tmp_db),
+                patch("app.services.orchestrator.create_research_run", lambda **kw: pers_mod.create_research_run(db_path=tmp_db, **kw)),
+                patch("app.services.orchestrator.update_research_run", lambda run_id, **kw: pers_mod.update_research_run(run_id, db_path=tmp_db, **kw)),
+                patch("app.services.orchestrator.save_checkpoint", lambda run_id, stage, **kw: pers_mod.save_checkpoint(run_id, stage, db_path=tmp_db, **kw)),
+                patch("app.services.orchestrator.get_latest_checkpoint", lambda run_id: pers_mod.get_latest_checkpoint(run_id, db_path=tmp_db)),
+                patch("app.services.orchestrator.save_companies_batch", lambda items: pers_mod.save_companies_batch(items, db_path=tmp_db)),
+                patch("app.services.url_frontier.UrlFrontier.add_urls_batch", lambda self, items: len(items)),
+                patch("app.services.url_frontier.UrlFrontier.fetch_batch", lambda self, batch_size=50, urls=None: []),
+                patch("app.services.url_frontier.UrlFrontier.mark_batch", lambda self, updates: None),
+                patch("app.services.orchestrator.export_csv", lambda leads, fn: exp_mod.export_csv(leads, str(Path(tmpdir) / fn))),
+                patch("app.services.orchestrator.export_discovery_csv", lambda recs, fn: exp_mod.export_discovery_csv(recs, str(Path(tmpdir) / fn))),
+                patch("app.services.crm_service.trigger_auto_crm_sync", lambda **kw: None),
+                patch("app.services.public_web_discovery.PublicWebDiscoveryGateway.run_discovery", _fake_disc),
+                patch("app.services.orchestrator.crawl_website", _fake_crawl),
+            ):
+                res = execute_autonomous_run(city="Bhubaneswar", limit=3, phone_required=True)
+
         self.assertTrue(res["qualified"] > 0)
         self.assertTrue(res["leads_with_phone"] > 0)
         # Every returned lead must have a phone number

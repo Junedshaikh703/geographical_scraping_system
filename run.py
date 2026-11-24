@@ -107,11 +107,13 @@ if __name__ == "__main__":
     print(f" Mode: {'Auto-reload on app/ changes' if reload else 'Production (No reload)'}")
     print(f"=======================================================\n")
 
-    try:
-        from app.services.persistence import reset_city_scrape_state
-        reset_city_scrape_state("")
-    except Exception:
-        pass
+    if "--reset-db" in args:
+        try:
+            from app.services.persistence import reset_city_scrape_state
+            reset_city_scrape_state("")
+            print("[server] Reset database state via --reset-db flag.")
+        except Exception:
+            pass
 
     try:
         if reload:

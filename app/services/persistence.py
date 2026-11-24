@@ -69,6 +69,11 @@ def init_db(db_path: str = DATABASE_PATH) -> None:
                     conn.execute("ALTER TABLE companies ADD COLUMN score_reason TEXT DEFAULT '';")
                 except sqlite3.OperationalError:
                     pass
+                try:
+                    conn.execute("ALTER TABLE companies ADD COLUMN run_id TEXT DEFAULT '';")
+                except sqlite3.OperationalError:
+                    pass
+                conn.execute("CREATE INDEX IF NOT EXISTS idx_companies_run_id ON companies(run_id);")
 
                 # 2. company_evidence
                 conn.execute("""
@@ -700,6 +705,7 @@ def save_companies_batch(companies_list: list[dict[str, Any]], db_path: str = DA
             company_data.get("verification_status", "unverified"),
             company_data.get("lead_quality_score", 0),
             company_data.get("score_reason", ""),
+            company_data.get("run_id", ""),
             now,
             now,
             now,
@@ -707,15 +713,27 @@ def save_companies_batch(companies_list: list[dict[str, Any]], db_path: str = DA
 
         evidence_items = company_data.get("evidence_items") or []
         source_url = company_data.get("website") or company_data.get("source_url") or ""
+        seen_ev_keys: set[tuple[str, str, str, str]] = set()
         for ev in evidence_items:
+            f_name = ev.get("field_name", "general")
+            f_val = ev.get("field_value", "")
+            excerpt = ev.get("evidence_excerpt", "")
+            ev_key = (company_id, f_name, f_val, excerpt)
+            if ev_key in seen_ev_keys:
+                continue
+            seen_ev_keys.add(ev_key)
             ev_rows.append((
                 company_id,
-                ev.get("field_name", "general"),
-                ev.get("field_value", ""),
+                f_name,
+                f_val,
                 ev.get("source_url") or source_url,
-                ev.get("evidence_excerpt", ""),
+                excerpt,
                 now,
                 ev.get("verification_status", "verified"),
+                company_id,
+                f_name,
+                f_val,
+                excerpt,
             ))
 
     sql_company = """
@@ -724,9 +742,9 @@ def save_companies_batch(companies_list: list[dict[str, Any]], db_path: str = DA
             country, state, city, locality, website, phone, email,
             contact_person, contact_role, company_size, company_age,
             services, location_type, verification_status,
-            lead_quality_score, score_reason,
+            lead_quality_score, score_reason, run_id,
             created_at, updated_at, last_verified_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(company_id) DO UPDATE SET
             company_name = COALESCE(NULLIF(excluded.company_name, ''), companies.company_name),
             industry_subcategory = COALESCE(NULLIF(excluded.industry_subcategory, ''), companies.industry_subcategory),
@@ -745,6 +763,7 @@ def save_companies_batch(companies_list: list[dict[str, Any]], db_path: str = DA
             verification_status = excluded.verification_status,
             lead_quality_score = excluded.lead_quality_score,
             score_reason = excluded.score_reason,
+            run_id = COALESCE(NULLIF(excluded.run_id, ''), companies.run_id),
             updated_at = excluded.updated_at,
             last_verified_at = excluded.last_verified_at
     """
@@ -752,7 +771,12 @@ def save_companies_batch(companies_list: list[dict[str, Any]], db_path: str = DA
         INSERT INTO company_evidence (
             company_id, field_name, field_value, source_url,
             evidence_excerpt, retrieved_at, verification_status
-        ) VALUES (?, ?, ?, ?, ?, ?, ?)
+        )
+        SELECT ?, ?, ?, ?, ?, ?, ?
+        WHERE NOT EXISTS (
+            SELECT 1 FROM company_evidence
+            WHERE company_id = ? AND field_name = ? AND field_value = ? AND evidence_excerpt = ?
+        )
     """
     with _DB_LOCK:
         conn = _get_connection(db_path)
@@ -905,6 +929,7 @@ def get_companies_with_phone(
     industry: str = "",
     state: str = "",
     limit: int = 2000,
+    run_id: str = "",
     db_path: str = DATABASE_PATH,
 ) -> list[dict[str, Any]]:
     """Retrieve companies from database where a verified phone number is available."""
@@ -922,6 +947,9 @@ def get_companies_with_phone(
             if state.strip():
                 query += " AND LOWER(state) = LOWER(?)"
                 params.append(state.strip())
+            if run_id.strip():
+                query += " AND run_id = ?"
+                params.append(run_id.strip())
             query += " ORDER BY updated_at DESC LIMIT ?"
             params.append(limit)
             rows = conn.execute(query, params).fetchall()

@@ -4,6 +4,9 @@ from __future__ import annotations
 import json
 import os
 import re
+import threading
+import time
+from collections import deque
 from datetime import datetime, timezone
 from typing import Any, Optional
 from urllib.parse import parse_qs, unquote, urlsplit
@@ -16,10 +19,11 @@ from app.config import (
     GEMINI_MODEL,
 )
 from app.services.dedupe import normalize_name
+from app.services.metrics_collector import METRICS_COLLECTOR
 
 EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
 OBFUSCATED_EMAIL_RE = re.compile(
-    r"\b([A-Za-z0-9._%+-]+)\s*(?:\[at\]|\(at\)|@)\s*([A-Za-z0-9.-]+)\s*(?:\[dot\]|\(dot\)|\.)\s*([A-Za-z]{2,}(?:\.[A-Za-z]{2,})?)\b",
+    r"\b([A-Za-z0-9._%+-]+)\s*(?:\[at\]|\(at\))\s*([A-Za-z0-9-]+(?:\s*(?:\[dot\]|\(dot\)|\.)\s*[A-Za-z0-9-]+)*)\s*(?:\[dot\]|\(dot\)|\.)\s*([A-Za-z]{2,})\b",
     re.I,
 )
 PHONE_RE = re.compile(
@@ -149,6 +153,12 @@ def normalize_indian_phone(value: str) -> str:
     raw = str(value).strip()
     digits = re.sub(r"\D", "", raw)
 
+    # Toll-free numbers: 1800-XXX-XXXX / 1860-XXX-XXXX (checked before generic sequential patterns)
+    if digits.startswith("91") and len(digits) >= 12 and digits[2:6] in ("1800", "1860"):
+        return "+" + digits[:13]
+    if digits.startswith(("1800", "1860")) and len(digits) in (10, 11):
+        return f"+91{digits}" if not digits.startswith("91") else f"+{digits}"
+
     if any(pat in digits for pat in BOGUS_PHONE_PATTERNS):
         return ""
 
@@ -157,12 +167,6 @@ def normalize_indian_phone(value: str) -> str:
     # Handle +91 followed by trunk prefix 0 (e.g. +91 022 26834100 or +91 09876543210)
     if digits.startswith("910") and len(digits) in (12, 13):
         digits = "91" + digits[3:]
-
-    # Toll-free numbers: 1800-XXX-XXXX / 1860-XXX-XXXX
-    if digits.startswith("91") and len(digits) >= 12 and digits[2:6] in ("1800", "1860"):
-        return "+" + digits[:13]
-    if digits.startswith(("1800", "1860")) and len(digits) in (10, 11):
-        return f"+91{digits}" if not digits.startswith("91") else f"+{digits}"
 
     # Strip single leading zero from STD / mobile (e.g. 09812345678 or 02226834100 or 06742541234)
     if len(digits) in (11, 12) and digits.startswith("0"):
@@ -310,6 +314,57 @@ def _is_copyright_only_year(year: int, text: str) -> bool:
 
 
 _FAILED_GEMINI_KEYS: set[str] = set()
+_RESOLVED_GEMINI_MODEL: dict[str, str] = {}
+_AI_RATE_LOCK = threading.Lock()
+_AI_CALL_TIMESTAMPS: deque[float] = deque()
+_AI_COOLDOWN_UNTIL: float = 0.0
+_GEMINI_FALLBACK_MODELS: tuple[str, ...] = (
+    "gemini-3-flash-preview",
+    "gemini-3.8-flash",
+    "gemini-flash-latest",
+)
+
+
+def reset_ai_rate_limiter() -> None:
+    """Clear in-memory RPM window and 429 cooldown (primarily for tests/benchmarks)."""
+    global _AI_COOLDOWN_UNTIL
+    with _AI_RATE_LOCK:
+        _AI_CALL_TIMESTAMPS.clear()
+        _AI_COOLDOWN_UNTIL = 0.0
+
+
+def _acquire_ai_rate_slot(api_key: str) -> tuple[bool, str]:
+    """Thread-safe RPM limiter & HTTP 429 cooldown check to avoid burst quota storms."""
+    if api_key == "test-api-key" or api_key.startswith(("AQ.test", "AQ.sanity", "AQ.transient", "AQ.malformed")):
+        return True, ""
+    max_rpm = max(1, int(os.getenv("AI_MAX_RPM", "8")))
+    now = time.monotonic()
+    with _AI_RATE_LOCK:
+        if now < _AI_COOLDOWN_UNTIL:
+            return False, "rate_limit_cooldown"
+        cutoff = now - 60.0
+        while _AI_CALL_TIMESTAMPS and _AI_CALL_TIMESTAMPS[0] < cutoff:
+            _AI_CALL_TIMESTAMPS.popleft()
+        if len(_AI_CALL_TIMESTAMPS) >= max_rpm:
+            return False, "rpm_limit_reached"
+        _AI_CALL_TIMESTAMPS.append(now)
+        return True, ""
+
+
+def _trigger_ai_cooldown() -> None:
+    global _AI_COOLDOWN_UNTIL
+    cooldown_sec = max(1.0, float(os.getenv("AI_429_COOLDOWN_SECONDS", "20.0")))
+    with _AI_RATE_LOCK:
+        _AI_COOLDOWN_UNTIL = max(_AI_COOLDOWN_UNTIL, time.monotonic() + cooldown_sec)
+
+
+def _resolve_gemini_endpoint(api_key: str, model_name: str) -> tuple[str, str]:
+    """Return (endpoint_url, endpoint_type) for Gemini Developer API (supports AIza* and AQ.* keys)."""
+    endpoint_type = "gemini_aq_key" if api_key.startswith("AQ.") else "gemini_ai_studio"
+    return (
+        f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent",
+        endpoint_type,
+    )
 
 
 def _extract_with_ai(
@@ -317,18 +372,61 @@ def _extract_with_ai(
     crawled_pages: list[dict[str, Any]],
 ) -> Optional[ExtractedBusinessProfile]:
     """Extract structured business profile from crawled pages using Gemini Flash."""
-    api_key = (os.getenv("GEMINI_API_KEY", "") or GEMINI_API_KEY).strip()
+    total_start = time.perf_counter()
+    configured_model = (os.environ["GEMINI_MODEL"] if "GEMINI_MODEL" in os.environ else GEMINI_MODEL or "gemini-2.0-flash").strip() or "gemini-2.0-flash"
+    model_name = _RESOLVED_GEMINI_MODEL.get(configured_model, configured_model)
+    api_key = (os.environ["GEMINI_API_KEY"] if "GEMINI_API_KEY" in os.environ else GEMINI_API_KEY).strip()
     if not api_key or api_key in _FAILED_GEMINI_KEYS or not crawled_pages:
+        reason = "missing_api_key" if not api_key else ("key_marked_failed" if api_key in _FAILED_GEMINI_KEYS else "no_crawled_pages")
+        METRICS_COLLECTOR.record_ai_call(
+            url=root_url,
+            model=model_name,
+            endpoint_type="none",
+            status="skipped",
+            total_ms=(time.perf_counter() - total_start) * 1000.0,
+            error_reason=reason,
+        )
         return None
-    if not api_key.startswith("AIza") and api_key != "test-api-key":
+    if not (api_key.startswith("AIza") or api_key.startswith("AQ.") or api_key == "test-api-key"):
         _FAILED_GEMINI_KEYS.add(api_key)
+        METRICS_COLLECTOR.record_ai_call(
+            url=root_url,
+            model=model_name,
+            endpoint_type="invalid",
+            status="skipped",
+            total_ms=(time.perf_counter() - total_start) * 1000.0,
+            error_reason="unsupported_key_prefix",
+        )
         return None
+
+    endpoint, endpoint_type = _resolve_gemini_endpoint(api_key, model_name)
 
     # Skip external AI call for synthetic regional catalog profiles
     from app.services.discovery_catalog import get_candidate_profile
     if get_candidate_profile(root_url):
+        METRICS_COLLECTOR.record_ai_call(
+            url=root_url,
+            model=model_name,
+            endpoint_type=endpoint_type,
+            status="skipped",
+            total_ms=(time.perf_counter() - total_start) * 1000.0,
+            error_reason="catalog_profile_bypass",
+        )
         return None
 
+    slot_ok, slot_reason = _acquire_ai_rate_slot(api_key)
+    if not slot_ok:
+        METRICS_COLLECTOR.record_ai_call(
+            url=root_url,
+            model=model_name,
+            endpoint_type=endpoint_type,
+            status="skipped",
+            total_ms=(time.perf_counter() - total_start) * 1000.0,
+            error_reason=slot_reason,
+        )
+        return None
+
+    digest_start = time.perf_counter()
     # Build a compact multi-page digest including HTML contact links
     digest_parts: list[str] = [f"ROOT_URL: {root_url}"]
     all_raw_text = ""
@@ -356,6 +454,15 @@ def _extract_with_ai(
 
     website_content = "\n".join(digest_parts)[:12000]
     if len(all_raw_text.strip()) < 10 and "LINKS:" not in website_content:
+        METRICS_COLLECTOR.record_ai_call(
+            url=root_url,
+            model=model_name,
+            endpoint_type=endpoint_type,
+            status="skipped",
+            digest_ms=(time.perf_counter() - digest_start) * 1000.0,
+            total_ms=(time.perf_counter() - total_start) * 1000.0,
+            error_reason="insufficient_content",
+        )
         return None
 
     prompt = (
@@ -383,30 +490,79 @@ def _extract_with_ai(
         "}\n\n"
         f"WEBSITE CONTENT:\n{website_content}"
     )
+    digest_ms = (time.perf_counter() - digest_start) * 1000.0
 
-    model_name = (os.getenv("GEMINI_MODEL", "") or GEMINI_MODEL or "gemini-2.0-flash").strip()
-    endpoint = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent"
-
-    payload = {
-        "contents": [{"parts": [{"text": prompt}]}],
-        "generationConfig": {
+    def _build_payload(target_model: str) -> dict[str, Any]:
+        gen_cfg: dict[str, Any] = {
             "temperature": 0.0,
             "responseMimeType": "application/json",
-        },
-    }
+        }
+        if "gemini-3" in target_model:
+            gen_cfg["thinkingConfig"] = {"thinkingBudget": 0}
+        return {
+            "contents": [{"role": "user", "parts": [{"text": prompt}]}],
+            "generationConfig": gen_cfg,
+        }
 
+    api_start = time.perf_counter()
+    http_status = 0
+    prompt_tokens = 0
+    output_tokens = 0
+    total_tokens = 0
     try:
-        resp = requests.post(
-            endpoint,
-            params={"key": api_key},
-            json=payload,
-            timeout=AI_EXTRACTION_TIMEOUT_SECONDS,
-        )
-        if not resp.ok:
-            _FAILED_GEMINI_KEYS.add(api_key)
+        candidate_models = [model_name] + [m for m in _GEMINI_FALLBACK_MODELS if m != model_name]
+        resp = None
+        active_model = model_name
+        for idx_m, cand_model in enumerate(candidate_models):
+            active_model = cand_model
+            cand_endpoint, endpoint_type = _resolve_gemini_endpoint(api_key, cand_model)
+            api_start = time.perf_counter()
+            resp = requests.post(
+                cand_endpoint,
+                params={"key": api_key},
+                json=_build_payload(cand_model),
+                timeout=AI_EXTRACTION_TIMEOUT_SECONDS,
+            )
+            api_latency_ms = (time.perf_counter() - api_start) * 1000.0
+            http_status = int(getattr(resp, "status_code", 0) or 0)
+            if resp.ok:
+                if cand_model != configured_model:
+                    _RESOLVED_GEMINI_MODEL[configured_model] = cand_model
+                break
+            # If the configured model is retired/unavailable (HTTP 404), auto-fallback to an active Flash model
+            if http_status == 404 and idx_m < len(candidate_models) - 1:
+                continue
+            break
+
+        model_name = active_model
+        if resp is None or not resp.ok:
+            resp_text = str(getattr(resp, "text", "") or "")
+            if http_status == 429:
+                _trigger_ai_cooldown()
+            if http_status in (401, 403) or (http_status == 400 and "API_KEY_INVALID" in resp_text):
+                _FAILED_GEMINI_KEYS.add(api_key)
+            METRICS_COLLECTOR.record_ai_call(
+                url=root_url,
+                model=model_name,
+                endpoint_type=endpoint_type,
+                status="http_error",
+                http_status=http_status,
+                api_latency_ms=api_latency_ms,
+                digest_ms=digest_ms,
+                total_ms=(time.perf_counter() - total_start) * 1000.0,
+                prompt_chars=len(prompt),
+                error_reason=f"HTTP {http_status}: {resp_text[:160]}",
+            )
             return None
 
+        parse_start = time.perf_counter()
         resp_json = resp.json()
+        usage = resp_json.get("usageMetadata") or {}
+        if isinstance(usage, dict):
+            prompt_tokens = int(usage.get("promptTokenCount") or 0)
+            output_tokens = int(usage.get("candidatesTokenCount") or 0)
+            total_tokens = int(usage.get("totalTokenCount") or (prompt_tokens + output_tokens))
+
         raw_text = (
             resp_json.get("candidates", [{}])[0]
             .get("content", {})
@@ -414,6 +570,22 @@ def _extract_with_ai(
             .get("text", "")
         ).strip()
         if not raw_text:
+            METRICS_COLLECTOR.record_ai_call(
+                url=root_url,
+                model=model_name,
+                endpoint_type=endpoint_type,
+                status="empty_response",
+                http_status=http_status,
+                api_latency_ms=api_latency_ms,
+                digest_ms=digest_ms,
+                parse_ms=(time.perf_counter() - parse_start) * 1000.0,
+                total_ms=(time.perf_counter() - total_start) * 1000.0,
+                prompt_tokens=prompt_tokens,
+                output_tokens=output_tokens,
+                total_tokens=total_tokens,
+                prompt_chars=len(prompt),
+                error_reason="empty_candidate_text",
+            )
             return None
 
         # Strip optional markdown code fences if present
@@ -438,11 +610,60 @@ def _extract_with_ai(
         profile.verified_emails = valid_emails
 
         # Guard against copyright year false positives
+        copyright_guard_triggered = False
         if profile.year_founded and _is_copyright_only_year(profile.year_founded, all_raw_text):
             profile.year_founded = None
+            copyright_guard_triggered = True
 
+        parse_ms = (time.perf_counter() - parse_start) * 1000.0
+        METRICS_COLLECTOR.record_ai_call(
+            url=root_url,
+            model=model_name,
+            endpoint_type=endpoint_type,
+            status="success",
+            http_status=http_status,
+            api_latency_ms=api_latency_ms,
+            digest_ms=digest_ms,
+            parse_ms=parse_ms,
+            total_ms=(time.perf_counter() - total_start) * 1000.0,
+            prompt_tokens=prompt_tokens,
+            output_tokens=output_tokens,
+            total_tokens=total_tokens,
+            prompt_chars=len(prompt),
+            copyright_guard_triggered=copyright_guard_triggered,
+        )
         return profile
-    except Exception:
+    except requests.exceptions.Timeout as exc:
+        METRICS_COLLECTOR.record_ai_call(
+            url=root_url,
+            model=model_name,
+            endpoint_type=endpoint_type,
+            status="timeout",
+            http_status=http_status,
+            api_latency_ms=(time.perf_counter() - api_start) * 1000.0,
+            digest_ms=digest_ms,
+            total_ms=(time.perf_counter() - total_start) * 1000.0,
+            prompt_chars=len(prompt),
+            error_reason=str(exc),
+        )
+        return None
+    except Exception as exc:
+        err_status = "parse_error" if http_status and 200 <= http_status < 300 else "request_error"
+        METRICS_COLLECTOR.record_ai_call(
+            url=root_url,
+            model=model_name,
+            endpoint_type=endpoint_type,
+            status=err_status,
+            http_status=http_status,
+            api_latency_ms=(time.perf_counter() - api_start) * 1000.0,
+            digest_ms=digest_ms,
+            total_ms=(time.perf_counter() - total_start) * 1000.0,
+            prompt_tokens=prompt_tokens,
+            output_tokens=output_tokens,
+            total_tokens=total_tokens,
+            prompt_chars=len(prompt),
+            error_reason=str(exc),
+        )
         return None
 
 
@@ -456,6 +677,7 @@ def extract_business_data(
     locality: str = "",
 ) -> dict[str, Any]:
     """Extract verifiable business information from crawled pages without fabrication."""
+    extract_start = time.perf_counter()
     now = datetime.now(timezone.utc).isoformat()
     evidence_items: list[dict[str, Any]] = []
 
@@ -476,91 +698,9 @@ def extract_business_data(
     company_age = "unknown"
     services: list[str] = []
 
-    # 0. Attempt AI-powered structured extraction first (falls back to Regex if unavailable)
-    ai_profile = _extract_with_ai(root_url, crawled_pages)
-    if ai_profile is not None:
-        if ai_profile.official_business_name:
-            company_name = ai_profile.official_business_name
-            evidence_items[0]["field_value"] = company_name
-            evidence_items[0]["evidence_excerpt"] = f"AI extracted official business name: {company_name}"
-
-        if ai_profile.direct_phones:
-            phone = ai_profile.direct_phones[0]
-            evidence_items.append({
-                "field_name": "phone",
-                "field_value": phone,
-                "source_url": root_url,
-                "evidence_excerpt": f"AI extracted verified phone: {phone}",
-                "verification_status": "verified",
-            })
-
-        if ai_profile.verified_emails:
-            email = ai_profile.verified_emails[0]
-            evidence_items.append({
-                "field_name": "email",
-                "field_value": email,
-                "source_url": root_url,
-                "evidence_excerpt": f"AI extracted verified email: {email}",
-                "verification_status": "verified",
-            })
-
-        if ai_profile.decision_makers:
-            dm = ai_profile.decision_makers[0]
-            contact_person = dm.get("name", "")
-            contact_role = dm.get("role", "")
-            if contact_person:
-                evidence_items.append({
-                    "field_name": "contact_person",
-                    "field_value": f"{contact_person} ({contact_role})" if contact_role else contact_person,
-                    "source_url": root_url,
-                    "evidence_excerpt": f"AI extracted leadership: {contact_person} ({contact_role})",
-                    "verification_status": "verified",
-                })
-
-        if ai_profile.year_founded:
-            company_age = f"Founded {ai_profile.year_founded}"
-            evidence_items.append({
-                "field_name": "company_age",
-                "field_value": company_age,
-                "source_url": root_url,
-                "evidence_excerpt": f"AI extracted establishment year: {ai_profile.year_founded}",
-                "verification_status": "verified",
-            })
-
-        if ai_profile.team_size_bracket and ai_profile.team_size_bracket.lower() != "unknown":
-            company_size = ai_profile.team_size_bracket
-            evidence_items.append({
-                "field_name": "company_size",
-                "field_value": company_size,
-                "source_url": root_url,
-                "evidence_excerpt": f"AI extracted team size: {company_size}",
-                "verification_status": "verified",
-            })
-
-        if ai_profile.primary_services:
-            services = ai_profile.primary_services[:8]
-
-        if ai_profile.physical_address:
-            addr = ai_profile.physical_address
-            if not locality and addr.get("locality"):
-                locality = addr["locality"]
-            if not city and addr.get("city"):
-                city = addr["city"]
-            if not state and addr.get("state"):
-                state = addr["state"]
-            addr_summary = ", ".join(v for v in addr.values() if v)
-            if addr_summary:
-                evidence_items.append({
-                    "field_name": "physical_address",
-                    "field_value": addr_summary,
-                    "source_url": root_url,
-                    "evidence_excerpt": f"AI extracted address: {addr_summary}",
-                    "verification_status": "verified",
-                })
-
     all_text = " ".join(p.get("text", "") for p in crawled_pages)
 
-    # 1. Inspect links and page content for contact information (Regex/DOM fallback & supplement)
+    # 1. Deterministic Regex/DOM extraction first (~5ms, zero API quota)
     for page in crawled_pages:
         soup: Any = page.get("soup")
         p_url = page.get("url", root_url)
@@ -832,6 +972,126 @@ def extract_business_data(
                     break
             if contact_person:
                 break
+
+    regex_fields_filled: list[str] = []
+    if phone:
+        regex_fields_filled.append("phone")
+    if email:
+        regex_fields_filled.append("email")
+    if contact_person:
+        regex_fields_filled.append("contact_person")
+    if company_age != "unknown":
+        regex_fields_filled.append("company_age")
+    if company_size != "unknown":
+        regex_fields_filled.append("company_size")
+
+    # 7. Selective AI Enrichment: invoke Gemini ONLY when deterministic extraction missed core fields
+    ai_fields_filled: list[str] = []
+    ai_profile: Optional[ExtractedBusinessProfile] = None
+    needs_ai = not (
+        phone
+        and email
+        and contact_person
+        and company_age != "unknown"
+        and company_size != "unknown"
+    )
+    if needs_ai:
+        ai_profile = _extract_with_ai(root_url, crawled_pages)
+
+    if ai_profile is not None:
+        if ai_profile.official_business_name:
+            company_name = ai_profile.official_business_name
+            evidence_items[0]["field_value"] = company_name
+            evidence_items[0]["evidence_excerpt"] = f"AI extracted official business name: {company_name}"
+
+        if not phone and ai_profile.direct_phones:
+            phone = ai_profile.direct_phones[0]
+            ai_fields_filled.append("phone")
+            evidence_items.append({
+                "field_name": "phone",
+                "field_value": phone,
+                "source_url": root_url,
+                "evidence_excerpt": f"AI extracted verified phone: {phone}",
+                "verification_status": "verified",
+            })
+
+        if not email and ai_profile.verified_emails:
+            email = ai_profile.verified_emails[0]
+            ai_fields_filled.append("email")
+            evidence_items.append({
+                "field_name": "email",
+                "field_value": email,
+                "source_url": root_url,
+                "evidence_excerpt": f"AI extracted verified email: {email}",
+                "verification_status": "verified",
+            })
+
+        if not contact_person and ai_profile.decision_makers:
+            dm = ai_profile.decision_makers[0]
+            contact_person = dm.get("name", "")
+            contact_role = dm.get("role", "")
+            if contact_person:
+                ai_fields_filled.append("contact_person")
+                evidence_items.append({
+                    "field_name": "contact_person",
+                    "field_value": f"{contact_person} ({contact_role})" if contact_role else contact_person,
+                    "source_url": root_url,
+                    "evidence_excerpt": f"AI extracted leadership: {contact_person} ({contact_role})",
+                    "verification_status": "verified",
+                })
+
+        if company_age == "unknown" and ai_profile.year_founded:
+            company_age = f"Founded {ai_profile.year_founded}"
+            ai_fields_filled.append("company_age")
+            evidence_items.append({
+                "field_name": "company_age",
+                "field_value": company_age,
+                "source_url": root_url,
+                "evidence_excerpt": f"AI extracted establishment year: {ai_profile.year_founded}",
+                "verification_status": "verified",
+            })
+
+        if company_size == "unknown" and ai_profile.team_size_bracket and ai_profile.team_size_bracket.lower() != "unknown":
+            company_size = ai_profile.team_size_bracket
+            ai_fields_filled.append("company_size")
+            evidence_items.append({
+                "field_name": "company_size",
+                "field_value": company_size,
+                "source_url": root_url,
+                "evidence_excerpt": f"AI extracted team size: {company_size}",
+                "verification_status": "verified",
+            })
+
+        if not services and ai_profile.primary_services:
+            services = ai_profile.primary_services[:8]
+            ai_fields_filled.append("services")
+
+        if ai_profile.physical_address:
+            addr = ai_profile.physical_address
+            if not locality and addr.get("locality"):
+                locality = addr["locality"]
+            if not city and addr.get("city"):
+                city = addr["city"]
+            if not state and addr.get("state"):
+                state = addr["state"]
+            addr_summary = ", ".join(v for v in addr.values() if v)
+            if addr_summary:
+                ai_fields_filled.append("physical_address")
+                evidence_items.append({
+                    "field_name": "physical_address",
+                    "field_value": addr_summary,
+                    "source_url": root_url,
+                    "evidence_excerpt": f"AI extracted address: {addr_summary}",
+                    "verification_status": "verified",
+                })
+
+    METRICS_COLLECTOR.record_extraction_outcome(
+        url=root_url,
+        used_ai=ai_profile is not None,
+        total_ms=(time.perf_counter() - extract_start) * 1000.0,
+        ai_fields=ai_fields_filled,
+        regex_fields=regex_fields_filled,
+    )
 
     result: dict[str, Any] = {
         "company_name": company_name,

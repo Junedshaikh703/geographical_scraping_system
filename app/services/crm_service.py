@@ -18,6 +18,7 @@ from urllib.parse import urlparse
 import requests
 
 from app.config import DATABASE_PATH
+from app.services.metrics_collector import METRICS_COLLECTOR
 from app.services.persistence import (
     get_crm_destination,
     get_crm_destinations_for_city,
@@ -331,12 +332,14 @@ def export_leads_to_destination(
         )
 
     # Format payload according to target CRM adapter
+    t_fmt0 = time.perf_counter()
     payload = format_leads_payload(
         leads=export_leads,
         crm_type=crm_type,
         city=city,
         field_mapping=mapping_cfg,
     )
+    format_ms = (time.perf_counter() - t_fmt0) * 1000.0
 
     req_headers = build_request_headers(
         crm_type=crm_type,
@@ -344,10 +347,23 @@ def export_leads_to_destination(
         custom_headers=headers_cfg,
     )
 
+    t_disp0 = time.perf_counter()
     success, code, body, err = send_payload_to_crm(
         target_url=target_url,
         payload=payload,
         headers=req_headers,
+    )
+    dispatch_ms = (time.perf_counter() - t_disp0) * 1000.0
+
+    METRICS_COLLECTOR.record_crm_export(
+        crm_type=crm_type,
+        status="success" if success else "failed",
+        status_code=code,
+        leads_count=len(export_leads),
+        format_ms=format_ms,
+        dispatch_ms=dispatch_ms,
+        retries=0 if success else 2,
+        trigger_type=trigger_type,
     )
 
     # Log export record to audit trail

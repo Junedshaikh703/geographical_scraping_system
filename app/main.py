@@ -138,8 +138,6 @@ def get_industries():
 def scrape(request: ScrapeRequest):
     """Primary web discovery endpoint maintaining backward-compatible response contract."""
     try:
-        from app.services.persistence import reset_city_scrape_state
-        reset_city_scrape_state(request.city)
         use_multi = bool(request.multi_locality or (request.limit > 100 and not request.locality))
         result = run_pipeline(
             city=request.city,
@@ -389,14 +387,31 @@ def get_database_status():
 
 
 @app.get("/api/data/counts")
-def get_database_counts(city: str = ""):
-    """Return phone, qualified, and discovery record counts, optionally filtered by desired location."""
+def get_database_counts(city: str = "", run_id: str = ""):
+    """Return phone, qualified, and discovery record counts, optionally filtered by city or run_id."""
     import sqlite3
     from app.config import DATABASE_PATH
     conn = sqlite3.connect(DATABASE_PATH)
     try:
         clean_city = city.strip()
-        if clean_city:
+        clean_run_id = run_id.strip()
+        if clean_run_id:
+            phone_count = conn.execute(
+                "SELECT COUNT(*) FROM companies WHERE phone IS NOT NULL AND phone != '' AND run_id = ?",
+                (clean_run_id,),
+            ).fetchone()[0]
+            qualified_count = conn.execute(
+                "SELECT COUNT(*) FROM companies WHERE run_id = ?",
+                (clean_run_id,),
+            ).fetchone()[0]
+            run_row = conn.execute(
+                "SELECT urls_discovered FROM research_runs WHERE run_id = ?",
+                (clean_run_id,),
+            ).fetchone()
+            discovery_count = int(run_row[0]) if (run_row and run_row[0]) else qualified_count
+            if discovery_count < qualified_count:
+                discovery_count = qualified_count
+        elif clean_city:
             phone_count = conn.execute(
                 "SELECT COUNT(*) FROM companies WHERE phone IS NOT NULL AND phone != '' AND LOWER(city) = LOWER(?)",
                 (clean_city,),
@@ -423,6 +438,7 @@ def get_database_counts(city: str = ""):
 
         return {
             "city": clean_city,
+            "run_id": clean_run_id,
             "phone_leads": phone_count,
             "qualified_companies": qualified_count,
             "discovery_records": discovery_count,
@@ -435,9 +451,10 @@ def get_database_counts(city: str = ""):
 @app.get("/api/data/qualified-companies")
 def get_database_qualified(
     city: str = "",
+    run_id: str = "",
     limit: int = Query(default=1000, ge=1, le=5000),
 ):
-    """Retrieve qualified leads from SQLite, optionally filtered by desired location."""
+    """Retrieve qualified leads from SQLite, optionally filtered by city or run_id."""
     int_limit = getattr(limit, "default", limit)
     try:
         int_limit = int(int_limit)
@@ -450,7 +467,13 @@ def get_database_qualified(
     conn.row_factory = sqlite3.Row
     try:
         clean_city = city.strip()
-        if clean_city:
+        clean_run_id = run_id.strip()
+        if clean_run_id:
+            rows = conn.execute(
+                "SELECT * FROM companies WHERE run_id = ? ORDER BY (phone != '') DESC, updated_at DESC LIMIT ?",
+                (clean_run_id, int_limit),
+            ).fetchall()
+        elif clean_city:
             rows = conn.execute(
                 "SELECT * FROM companies WHERE LOWER(city) = LOWER(?) ORDER BY (phone != '') DESC, updated_at DESC LIMIT ?",
                 (clean_city, int_limit),
@@ -502,6 +525,7 @@ def get_database_discovery(
 @app.get("/api/data/phone-leads")
 def get_database_phone_leads(
     city: str = "",
+    run_id: str = "",
     limit: int = Query(default=1000, ge=1, le=5000),
 ):
     """Retrieve verified leads that have available phone numbers from SQLite."""
@@ -512,7 +536,7 @@ def get_database_phone_leads(
         int_limit = 1000
 
     from app.services.persistence import get_companies_with_phone
-    return get_companies_with_phone(city=city, limit=int_limit)
+    return get_companies_with_phone(city=city, run_id=run_id, limit=int_limit)
 
 
 @app.get("/api/export/phone-leads")
@@ -689,8 +713,6 @@ def get_crm_logs(
 @app.post("/api/campaign/start")
 def start_multi_locality_campaign(request: CampaignStartRequest):
     """Launch an autonomous multi-locality deep campaign across all city commercial clusters."""
-    from app.services.persistence import reset_city_scrape_state
-    reset_city_scrape_state(request.city)
     started = AUTONOMOUS_ENGINE.start_campaign(
         city=request.city,
         category=request.category,
@@ -704,8 +726,10 @@ def start_multi_locality_campaign(request: CampaignStartRequest):
             status_code=409,
             detail="A multi-locality campaign is already actively running. Check /api/campaign/status.",
         )
+    camp_status = AUTONOMOUS_ENGINE.get_campaign_status()
     return {
         "status": "started",
+        "campaign_id": camp_status.get("campaign_id", ""),
         "city": request.city,
         "category": request.category,
         "target_limit": request.target_limit,
