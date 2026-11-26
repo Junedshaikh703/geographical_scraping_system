@@ -393,9 +393,11 @@ HTML_VIEWER = '''<!DOCTYPE html>
 
 def main():
     root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    docs_dir = os.path.join(root, "docs")
+    os.makedirs(docs_dir, exist_ok=True)
     svg_root_path = os.path.join(root, "architecture_diagram.svg")
-    svg_docs_path = os.path.join(root, "docs", "architecture_diagram.svg")
-    html_docs_path = os.path.join(root, "docs", "architecture_diagram.html")
+    svg_docs_path = os.path.join(docs_dir, "architecture_diagram.svg")
+    html_docs_path = os.path.join(docs_dir, "architecture_diagram.html")
 
     with open(svg_root_path, "w", encoding="utf-8") as f:
         f.write(SVG_CONTENT)

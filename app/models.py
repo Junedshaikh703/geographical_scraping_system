@@ -12,6 +12,8 @@ class ScrapeRequest(BaseModel):
     phone_only: bool = False
     multi_locality: bool = False
     locality: str = ""
+    batch_size: int = Field(default=10, ge=1)
+    webhook_url: Optional[str] = ""
 
 
 class Lead(BaseModel):
@@ -58,6 +60,7 @@ class ScrapeResponse(BaseModel):
     discovery_csv_file: str = ""
     master_excel_file: str = ""
     campaign_shards: List[Dict[str, Any]] = []
+    webhook_delivery_results: List[Dict[str, Any]] = []
 
 
 class CampaignStartRequest(BaseModel):
@@ -137,4 +140,37 @@ class CRMTestConnectionRequest(BaseModel):
     api_key: Optional[str] = ""
     headers: Optional[Dict[str, str]] = None
     timeout: float = 10.0
+
+
+# =========================================================================
+# Webhook Batch Streaming & Deduplication Models
+# =========================================================================
+
+class WebhookBatchDeliveryResult(BaseModel):
+    delivered: bool
+    status_code: int
+    batch_count: int
+    timestamp: str
+    target_url: str
+    error_message: Optional[str] = None
+    response_summary: Optional[str] = None
+
+
+class WebhookStreamBatchRequest(BaseModel):
+    webhook_url: Optional[str] = None
+    batch_size: int = Field(default=10, ge=1)
+    items: List[Dict[str, Any]] = []
+    auto_flush: bool = True
+
+
+class WebhookStreamBatchResponse(BaseModel):
+    success: bool
+    target_webhook_url: str
+    batch_size_N: int
+    total_received: int
+    unique_accumulated: int
+    duplicates_filtered: int
+    batches_dispatched: int
+    pending_in_buffer: int
+    delivery_results: List[WebhookBatchDeliveryResult]
 

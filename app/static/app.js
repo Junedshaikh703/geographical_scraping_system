@@ -669,6 +669,11 @@ if (form) {
       }
     }
 
+    const webhookUrlInput = document.getElementById("webhookUrl");
+    const batchSizeInput = document.getElementById("batchSize");
+    const rawBatchSize = batchSizeInput ? parseInt(batchSizeInput.value, 10) : 10;
+    const batchSizeVal = (!rawBatchSize || isNaN(rawBatchSize) || rawBatchSize <= 0) ? 10 : rawBatchSize;
+
     const payload = {
       city,
       state: state || null,
@@ -678,6 +683,8 @@ if (form) {
       phone_only: phoneOnly,
       multi_locality: Boolean(multiLocalityCheckbox && multiLocalityCheckbox.checked),
       concurrency: 8,
+      webhook_url: webhookUrlInput ? webhookUrlInput.value.trim() : "",
+      batch_size: batchSizeVal,
     };
 
     const scrapeStartTime = performance.now();
@@ -704,10 +711,14 @@ if (form) {
         ? `${data.duration_seconds.toFixed(1)}s`
         : `${clientElapsedSec.toFixed(1)}s`;
 
+      const webhookBadge = (data.webhook_delivery_results && data.webhook_delivery_results.length > 0)
+        ? `<br/>📡 <strong>Webhook Batch Delivery:</strong> ${data.webhook_delivery_results.length} batch(es) delivered (Batch size N=${batchSizeVal}). Status: ${data.webhook_delivery_results.every(r => r.delivered) ? '✅ 2xx Delivered' : '⚠️ Non-2xx/Failed'}`
+        : '';
+
       if (statusBox) {
         statusBox.className = "status-banner success";
         statusBox.innerHTML = `
-          ✅ <strong>Scrape Run Completed for ${escapeHtml(city)}!</strong> Discovered ${data.discovered} candidates and extracted ${data.qualified} qualified leads (${cityPhoneCount} with verified phone numbers) in ${displayDuration}.
+          ✅ <strong>Scrape Run Completed for ${escapeHtml(city)}!</strong> Discovered ${data.discovered} candidates and extracted ${data.qualified} qualified leads (${cityPhoneCount} with verified phone numbers) in ${displayDuration}.${webhookBadge}
         `;
       }
 

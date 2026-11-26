@@ -67,6 +67,18 @@ GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
 GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-2.0-flash").strip()
 AI_EXTRACTION_TIMEOUT_SECONDS = float(os.getenv("AI_EXTRACTION_TIMEOUT_SECONDS", "10.0"))
 
+# Webhook Streaming & Batch Pipeline Configuration
+DEFAULT_WEBHOOK_URL = os.getenv("WEBHOOK_URL", os.getenv("TARGET_WEBHOOK_URL", "")).strip()
+DEFAULT_WEBHOOK_BATCH_SIZE = max(1, int(os.getenv("WEBHOOK_BATCH_SIZE", "10")))
+
+# CORS Configuration (for Vercel / external frontend deployments)
+_raw_allowed_origins = os.getenv("ALLOWED_ORIGINS", "*").strip()
+ALLOWED_ORIGINS = (
+    ["*"]
+    if not _raw_allowed_origins or _raw_allowed_origins == "*"
+    else [origin.strip().rstrip("/") for origin in _raw_allowed_origins.split(",") if origin.strip()]
+)
+
 # =========================================================================
 # Industry Configuration Matrix (Section 4)
 # =========================================================================

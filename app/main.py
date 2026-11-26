@@ -15,11 +15,12 @@ warnings.filterwarnings(
 )
 
 from fastapi import FastAPI, HTTPException, Query
+from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.types import ASGIApp, Receive, Scope, Send
 
-from app.config import DATA_DIR, INDUSTRY_CONFIG
+from app.config import ALLOWED_ORIGINS, DATA_DIR, INDUSTRY_CONFIG
 from app.models import (
     CRMDestinationCreate,
     CRMDestinationUpdate,
@@ -28,8 +29,11 @@ from app.models import (
     CampaignStartRequest,
     ScrapeRequest,
     ScrapeResponse,
+    WebhookStreamBatchRequest,
+    WebhookStreamBatchResponse,
 )
 from app.services.autonomous_worker import AUTONOMOUS_ENGINE
+from app.services.webhook_batch_pipeline import process_items_through_batch_pipeline
 from app.services.crm_service import (
     export_city_leads_to_all_destinations,
     export_leads_dynamic,
@@ -79,6 +83,15 @@ app = FastAPI(
 )
 
 app.add_middleware(GracefulCancellationMiddleware)
+
+_allow_all_origins = ALLOWED_ORIGINS == ["*"]
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=ALLOWED_ORIGINS,
+    allow_credentials=not _allow_all_origins,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
 
 BASE_DIR = Path(__file__).resolve().parent
 STATIC_DIR = BASE_DIR / "static"
@@ -148,6 +161,8 @@ def scrape(request: ScrapeRequest):
             locality=request.locality,
             phone_required=request.phone_required or request.phone_only,
             multi_locality=use_multi,
+            webhook_url=request.webhook_url,
+            batch_size=request.batch_size,
         )
         return result
     except (asyncio.CancelledError, KeyboardInterrupt):
@@ -225,15 +240,24 @@ def resume_run(run_id: str):
 
 @app.get("/api/download")
 def download_csv(path: str):
-    file_path = Path(path)
+    raw_path = Path(path)
+    candidate = raw_path if raw_path.is_absolute() else (BASE_DIR.parent / raw_path)
+    resolved = candidate.resolve()
+    data_root = DATA_DIR.resolve()
 
-    if not file_path.exists():
+    if not resolved.is_relative_to(data_root):
+        raise HTTPException(
+            status_code=403,
+            detail="Access denied: downloads are restricted to the data directory.",
+        )
+
+    if not resolved.is_file():
         raise HTTPException(status_code=404, detail="CSV file not found")
 
     return FileResponse(
-        file_path,
+        resolved,
         media_type="text/csv",
-        filename=file_path.name,
+        filename=resolved.name,
     )
 
 
@@ -704,6 +728,37 @@ def get_crm_logs(
     except (ValueError, TypeError):
         int_limit = 50
     return list_crm_export_logs(destination_id=destination_id or None, city=city or None, limit=int_limit)
+
+
+# =========================================================================
+# Webhook Streaming & Batch Deduplication Pipeline
+# =========================================================================
+
+@app.post("/api/webhook/stream-batch", response_model=WebhookStreamBatchResponse)
+def stream_batch_to_webhook(request: WebhookStreamBatchRequest):
+    """
+    Deduplicate a stream of scraper items and dispatch immediate batches of size N
+    to the target webhook URL with delivery validation.
+    """
+    summary = process_items_through_batch_pipeline(
+        items=request.items,
+        webhook_url=request.webhook_url,
+        batch_size=request.batch_size,
+        auto_flush=request.auto_flush,
+    )
+    delivery_results = summary.get("delivery_results", [])
+    all_delivered = bool(delivery_results) and all(r.get("delivered", False) for r in delivery_results)
+    return {
+        "success": all_delivered if delivery_results else True,
+        "target_webhook_url": summary.get("target_webhook_url", ""),
+        "batch_size_N": summary.get("batch_size_N", request.batch_size),
+        "total_received": summary.get("total_received", 0),
+        "unique_accumulated": summary.get("unique_accumulated", 0),
+        "duplicates_filtered": summary.get("duplicates_filtered", 0),
+        "batches_dispatched": summary.get("batches_dispatched", 0),
+        "pending_in_buffer": summary.get("pending_in_buffer", 0),
+        "delivery_results": delivery_results,
+    }
 
 
 # =========================================================================

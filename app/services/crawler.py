@@ -64,7 +64,12 @@ def _fetch_url_resilient(current_url: str) -> requests.Response:
     try:
         return _SESSION.get(alt_url, timeout=timeout_tuple, allow_redirects=True)
     except requests.exceptions.SSLError:
-        return _SESSION.get(alt_url, timeout=timeout_tuple, allow_redirects=True, verify=False)
+        try:
+            return _SESSION.get(alt_url, timeout=timeout_tuple, allow_redirects=True, verify=False)
+        except Exception:
+            return None
+    except Exception:
+        return None
 
 
 def _extract_rich_page_text(soup: BeautifulSoup) -> str:
@@ -160,6 +165,13 @@ def crawl_website(
             if pages_crawled == 0:
                 result["status"] = "failed"
                 result["error"] = f"Connection failed: {exc}"
+                return result
+            continue
+
+        if resp is None:
+            if pages_crawled == 0:
+                result["status"] = "failed"
+                result["error"] = "Connection failed: no HTTP response"
                 return result
             continue
 

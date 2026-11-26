@@ -94,6 +94,23 @@ class TestAPIEndpoints(unittest.TestCase):
             download_csv("data/non_existent_file.csv")
         self.assertEqual(ctx.exception.status_code, 404)
 
+    def test_download_blocks_path_traversal(self):
+        for unsafe_path in (".env", "../.env", "app/main.py"):
+            with self.assertRaises(HTTPException) as ctx:
+                download_csv(unsafe_path)
+            self.assertEqual(ctx.exception.status_code, 403)
+
+    def test_cors_and_webhook_routes_registered(self):
+        from fastapi.middleware.cors import CORSMiddleware
+        middleware_classes = [m.cls for m in app.user_middleware]
+        self.assertIn(CORSMiddleware, middleware_classes)
+
+        route_paths = {getattr(r, "path", "") for r in app.routes}
+        self.assertIn("/health", route_paths)
+        self.assertIn("/api/health", route_paths)
+        self.assertIn("/api/scrape", route_paths)
+        self.assertIn("/api/webhook/stream-batch", route_paths)
+
     def test_download_success(self):
         # Create a small temp CSV inside DATA_DIR (cwd-independent)
         from app.config import DATA_DIR

@@ -160,6 +160,14 @@
             <label class="form-label" for="limit">Target Lead Limit</label>
             <input id="limit" class="form-input" type="number" min="1" max="10000" value="200" required />
           </div>
+          <div class="form-group">
+            <label class="form-label" for="webhookUrl">Target Webhook URL (Optional or .env)</label>
+            <input id="webhookUrl" class="form-input" placeholder="https://webhook.site/... (or .env fallback)" />
+          </div>
+          <div class="form-group">
+            <label class="form-label" for="batchSize">Webhook Batch Size N (Default: 10)</label>
+            <input id="batchSize" class="form-input" type="number" min="1" max="1000" value="10" placeholder="10" />
+          </div>
         </div>
 
         <!-- Quick Pick Presets -->

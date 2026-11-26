@@ -51,6 +51,8 @@ def execute_autonomous_run(
     include_seeds: bool = True,
     exclude_domains: Optional[set[str]] = None,
     stop_event: Optional[Any] = None,
+    webhook_url: Optional[str] = None,
+    batch_size: int = 10,
 ) -> dict[str, Any]:
     """Execute end-to-end autonomous business discovery, crawling, extraction, and verification."""
     start_time = time.monotonic()
@@ -72,6 +74,8 @@ def execute_autonomous_run(
             state=clean_state,
             country=clean_country,
             phone_required=phone_required,
+            webhook_url=webhook_url,
+            batch_size=batch_size,
         )
 
     # 1. Initialize or load run state
@@ -628,6 +632,24 @@ def execute_autonomous_run(
     except Exception as exc:
         print(f"[orchestrator] CRM auto-sync dispatch notice: {exc}", flush=True)
 
+    # Webhook Streaming & Batch Pipeline Dispatch
+    webhook_delivery_results = []
+    try:
+        from app.services.webhook_batch_pipeline import WebhookBatchCollector
+        collector = WebhookBatchCollector(
+            webhook_url=webhook_url,
+            batch_size=batch_size,
+            customer_name=f"Autonomous Scraper ({clean_city})",
+        )
+        if collector.webhook_url:
+            for lead in public_leads:
+                collector.add_item(lead)
+            if collector.current_batch:
+                collector.flush()
+            webhook_delivery_results = collector.delivery_results
+    except Exception as exc:
+        print(f"[orchestrator] Webhook batch pipeline notice: {exc}", flush=True)
+
     master_excel = str(DATA_DIR / "companies_leads.xlsx").replace("\\", "/")
 
     return {
@@ -647,6 +669,7 @@ def execute_autonomous_run(
         "phone_leads_csv_file": phone_export_path,
         "discovery_csv_file": discovery_export_path,
         "master_excel_file": master_excel,
+        "webhook_delivery_results": webhook_delivery_results,
     }
 
 
@@ -660,6 +683,8 @@ def execute_multi_locality_campaign(
     campaign_id: Optional[str] = None,
     progress_callback: Optional[Callable[[dict[str, Any]], None]] = None,
     stop_event: Optional[threading.Event] = None,
+    webhook_url: Optional[str] = None,
+    batch_size: int = 10,
 ) -> dict[str, Any]:
     """
     Cumulative Strategy (A + B): Multi-Locality Sharded Autonomous Campaign.
@@ -975,6 +1000,24 @@ def execute_multi_locality_campaign(
             "active_message": f"Campaign finished: {len(public_leads)} verified leads extracted across {completed_shards_count} commercial hubs.",
         })
 
+    # Webhook Streaming & Batch Pipeline Dispatch
+    webhook_delivery_results = []
+    try:
+        from app.services.webhook_batch_pipeline import WebhookBatchCollector
+        collector = WebhookBatchCollector(
+            webhook_url=webhook_url,
+            batch_size=batch_size,
+            customer_name=f"Campaign ({clean_city})",
+        )
+        if collector.webhook_url:
+            for lead in public_leads:
+                collector.add_item(lead)
+            if collector.current_batch:
+                collector.flush()
+            webhook_delivery_results = collector.delivery_results
+    except Exception as exc:
+        print(f"[orchestrator] Webhook campaign batch pipeline notice: {exc}", flush=True)
+
     return {
         "run_id": campaign_id,
         "requested_city": clean_city,
@@ -993,4 +1036,5 @@ def execute_multi_locality_campaign(
         "discovery_csv_file": discovery_export_path,
         "master_excel_file": master_excel,
         "campaign_shards": shard_summaries,
+        "webhook_delivery_results": webhook_delivery_results,
     }
