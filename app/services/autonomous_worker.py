@@ -88,6 +88,8 @@ class AutonomousScraperEngine:
         phone_required: bool = True,
         state: str = "",
         country: str = "India",
+        webhook_url: Optional[str] = None,
+        batch_size: int = 10,
     ) -> bool:
         with self._campaign_lock:
             if self._campaign_thread and self._campaign_thread.is_alive():
@@ -112,6 +114,7 @@ class AutonomousScraperEngine:
                 "completed_at": "",
                 "error": "",
                 "recent_activity": [f"Campaign {camp_id} started for {city} (Target: {target_limit})"],
+                "webhook_delivery_results": [],
             }
 
             def _campaign_worker():
@@ -146,6 +149,8 @@ class AutonomousScraperEngine:
                         campaign_id=camp_id,
                         progress_callback=_on_progress,
                         stop_event=self._campaign_stop_event,
+                        webhook_url=webhook_url,
+                        batch_size=batch_size,
                     )
                     with self._campaign_lock:
                         self._campaign_status["is_active"] = False
@@ -153,6 +158,7 @@ class AutonomousScraperEngine:
                         self._campaign_status["completed_at"] = datetime.now(timezone.utc).isoformat()
                         self._campaign_status["percent_complete"] = 100
                         self._campaign_status["leads_accumulated"] = res.get("qualified", 0)
+                        self._campaign_status["webhook_delivery_results"] = res.get("webhook_delivery_results", [])
                         fin_msg = f"Campaign finished: {res.get('qualified', 0)} qualified ({res.get('leads_with_phone', 0)} with phone) in {res.get('duration_seconds', 0)}s"
                         self._campaign_status["active_message"] = fin_msg
                         self._campaign_status["recent_activity"].append(fin_msg)

@@ -70,6 +70,8 @@ class CampaignStartRequest(BaseModel):
     state: str = ""
     country: str = "India"
     phone_required: bool = True
+    webhook_url: Optional[str] = ""
+    batch_size: int = Field(default=10, ge=1)
 
 
 class CampaignStatusResponse(BaseModel):
@@ -89,6 +91,7 @@ class CampaignStatusResponse(BaseModel):
     completed_at: str = ""
     error: str = ""
     recent_activity: List[Any] = []
+    webhook_delivery_results: List[Dict[str, Any]] = []
 
 
 # =========================================================================

@@ -775,6 +775,8 @@ def start_multi_locality_campaign(request: CampaignStartRequest):
         phone_required=request.phone_required,
         state=request.state,
         country=request.country,
+        webhook_url=request.webhook_url,
+        batch_size=request.batch_size,
     )
     if not started:
         raise HTTPException(

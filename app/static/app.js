@@ -99,9 +99,13 @@ function startCampaignPolling(city) {
             submitButton.disabled = false;
             submitButton.innerHTML = `⚡ Start Geographical Scrape for <span id="submitCityName">${escapeHtml(activeCity)}</span>`;
           }
+          const webhookRes = st.webhook_delivery_results || [];
+          const webhookBadge = webhookRes.length > 0
+            ? `<br/>📡 <strong>Webhook Batch Delivery:</strong> ${webhookRes.length} batch(es) dispatched. Status: ${webhookRes.every(r => r.delivered) ? '✅ 2xx Delivered' : '⚠️ Non-2xx/Failed'}`
+            : '';
           if (statusBox) {
             statusBox.className = "status-banner success";
-            statusBox.innerHTML = `✅ <strong>Autonomous Campaign Completed for ${escapeHtml(city || activeCity)}!</strong> Extracted ${st.leads_accumulated} verified leads across ${st.total_shards} commercial hubs.`;
+            statusBox.innerHTML = `✅ <strong>Autonomous Campaign Completed for ${escapeHtml(city || activeCity)}!</strong> Extracted ${st.leads_accumulated} verified leads across ${st.total_shards} commercial hubs.${webhookBadge}`;
           }
           if (campaignProgressBar) campaignProgressBar.style.width = "100%";
           if (campaignPercentText) campaignPercentText.textContent = "100%";
@@ -110,6 +114,7 @@ function startCampaignPolling(city) {
           }
           await loadLocationData();
           await fetchTabDataset(currentActiveTab);
+          if (typeof loadCRMData === "function") await loadCRMData();
         }
       }
     } catch (pollErr) {
@@ -613,6 +618,12 @@ if (form) {
       resultsContainer.innerHTML = '<div class="status-banner" style="margin-top: 10px;">Crawling web sources for ' + escapeHtml(city) + '...</div>';
     }
 
+    const webhookUrlInput = document.getElementById("webhookUrl");
+    const batchSizeInput = document.getElementById("batchSize");
+    const rawBatchSize = batchSizeInput ? parseInt(batchSizeInput.value, 10) : 10;
+    const batchSizeVal = (!rawBatchSize || isNaN(rawBatchSize) || rawBatchSize <= 0) ? 10 : rawBatchSize;
+    const webhookUrlVal = webhookUrlInput ? webhookUrlInput.value.trim() : "";
+
     const isMultiCampaign = Boolean(multiLocalityCheckbox && multiLocalityCheckbox.checked);
 
     if (isMultiCampaign) {
@@ -636,6 +647,8 @@ if (form) {
             category,
             target_limit: limit,
             phone_required: phoneOnly,
+            webhook_url: webhookUrlVal,
+            batch_size: batchSizeVal,
           }),
         });
 
@@ -669,11 +682,6 @@ if (form) {
       }
     }
 
-    const webhookUrlInput = document.getElementById("webhookUrl");
-    const batchSizeInput = document.getElementById("batchSize");
-    const rawBatchSize = batchSizeInput ? parseInt(batchSizeInput.value, 10) : 10;
-    const batchSizeVal = (!rawBatchSize || isNaN(rawBatchSize) || rawBatchSize <= 0) ? 10 : rawBatchSize;
-
     const payload = {
       city,
       state: state || null,
@@ -683,7 +691,7 @@ if (form) {
       phone_only: phoneOnly,
       multi_locality: Boolean(multiLocalityCheckbox && multiLocalityCheckbox.checked),
       concurrency: 8,
-      webhook_url: webhookUrlInput ? webhookUrlInput.value.trim() : "",
+      webhook_url: webhookUrlVal,
       batch_size: batchSizeVal,
     };
 
