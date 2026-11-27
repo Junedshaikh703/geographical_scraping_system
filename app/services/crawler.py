@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import re
+import time
 from typing import Any, Optional
 from urllib.parse import unquote, urljoin, urlsplit, urlunsplit
 
@@ -32,25 +33,58 @@ TARGET_PAGE_PATTERNS = {
     "case_studies": re.compile(r"(case-studies|portfolio|clients|work)", re.I),
 }
 
+MAX_HTML_BYTES = 512 * 1024  # 512 KB cap prevents slow-trickle hangs and 512 MB OOMs
+
 _SESSION = requests.Session()
 _adapter = HTTPAdapter(
     pool_connections=32,
     pool_maxsize=32,
-    max_retries=Retry(total=1, backoff_factor=0.2, status_forcelist=[500, 502, 503, 504]),
+    max_retries=Retry(total=0),
 )
 _SESSION.mount("https://", _adapter)
 _SESSION.mount("http://", _adapter)
 _SESSION.headers.update(HEADERS)
 
 
-def _fetch_url_resilient(current_url: str) -> requests.Response:
-    """Perform HTTP GET with automatic www-prefix and SSL verification fallbacks."""
-    timeout_tuple = (2.5, CRAWLER_TIMEOUT_SECONDS)
+def _safe_get_bounded(url: str, timeout_tuple: tuple[float, float], verify: bool = True) -> Optional[requests.Response]:
+    """Perform a streaming HTTP GET bounded by MAX_HTML_BYTES and total wall-clock read time."""
+    resp = _SESSION.get(url, timeout=timeout_tuple, allow_redirects=True, verify=verify, stream=True)
+    if not isinstance(resp, requests.Response):
+        return resp
     try:
-        return _SESSION.get(current_url, timeout=timeout_tuple, allow_redirects=True)
+        ctype = (resp.headers.get("Content-Type") or "").lower()
+        if ctype and not any(t in ctype for t in ("text/", "html", "xml", "json", "xhtml")):
+            resp.close()
+            return None
+
+        deadline = time.monotonic() + max(3.0, timeout_tuple[1] + 2.0)
+        chunks: list[bytes] = []
+        total_bytes = 0
+        for chunk in resp.iter_content(chunk_size=16384):
+            if not chunk:
+                continue
+            chunks.append(chunk)
+            total_bytes += len(chunk)
+            if total_bytes >= MAX_HTML_BYTES or time.monotonic() > deadline:
+                break
+        resp._content = b"".join(chunks)
+        resp._content_consumed = True
+        return resp
+    finally:
+        try:
+            resp.close()
+        except Exception:
+            pass
+
+
+def _fetch_url_resilient(current_url: str) -> Optional[requests.Response]:
+    """Perform HTTP GET with automatic www-prefix and SSL verification fallbacks."""
+    timeout_tuple = (2.0, CRAWLER_TIMEOUT_SECONDS)
+    try:
+        return _safe_get_bounded(current_url, timeout_tuple=timeout_tuple, verify=True)
     except requests.exceptions.SSLError:
         try:
-            return _SESSION.get(current_url, timeout=timeout_tuple, allow_redirects=True, verify=False)
+            return _safe_get_bounded(current_url, timeout_tuple=timeout_tuple, verify=False)
         except Exception:
             pass
     except Exception:
@@ -62,10 +96,10 @@ def _fetch_url_resilient(current_url: str) -> requests.Response:
     alt_host = host[4:] if host.startswith("www.") else f"www.{host}"
     alt_url = urlunsplit((parts.scheme, alt_host, parts.path or "/", parts.query, ""))
     try:
-        return _SESSION.get(alt_url, timeout=timeout_tuple, allow_redirects=True)
+        return _safe_get_bounded(alt_url, timeout_tuple=timeout_tuple, verify=True)
     except requests.exceptions.SSLError:
         try:
-            return _SESSION.get(alt_url, timeout=timeout_tuple, allow_redirects=True, verify=False)
+            return _safe_get_bounded(alt_url, timeout_tuple=timeout_tuple, verify=False)
         except Exception:
             return None
     except Exception:

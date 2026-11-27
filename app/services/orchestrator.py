@@ -425,6 +425,8 @@ def execute_autonomous_run(
     if concurrency > 1 and urls_to_crawl:
         executor = ThreadPoolExecutor(max_workers=concurrency)
         stopped_or_limit_hit = False
+        crawl_deadline = time.monotonic() + min(75.0, max(25.0, len(urls_to_crawl) * 1.6))
+        last_progress_time = time.monotonic()
         try:
             futures = {executor.submit(_crawl_worker, u): idx for idx, u in enumerate(urls_to_crawl)}
             pending = set(futures.keys())
@@ -435,7 +437,23 @@ def execute_autonomous_run(
                         pending_fut.cancel()
                     break
 
+                now_mono = time.monotonic()
+                idle_secs = now_mono - last_progress_time
+                # Watchdog: never hang indefinitely on 1-2 stalled remote sockets
+                if now_mono > crawl_deadline or (completed_crawl_tasks >= max(3, len(urls_to_crawl) // 2) and idle_secs > 14.0):
+                    print(
+                        f"[orchestrator] Crawl watchdog releasing {len(pending)} stalled site(s) "
+                        f"after {completed_crawl_tasks}/{len(urls_to_crawl)} completed.",
+                        flush=True,
+                    )
+                    stopped_or_limit_hit = True
+                    for pending_fut in pending:
+                        pending_fut.cancel()
+                    break
+
                 done, pending = wait(pending, timeout=0.35, return_when=FIRST_COMPLETED)
+                if done:
+                    last_progress_time = time.monotonic()
                 for fut in done:
                     if stop_event is not None and stop_event.is_set():
                         stopped_or_limit_hit = True
@@ -763,8 +781,15 @@ def execute_multi_locality_campaign(
     if not localities:
         shards = [clean_city]
     else:
-        # Use all known commercial hubs for real campaigns; keep small for micro-tests (target_limit <= 25)
-        max_shards = len(localities) if target_limit > 25 else min(8, len(localities))
+        # Scale shard count proportionally to target_limit so small runs finish quickly
+        if target_limit <= 25:
+            max_shards = min(3, len(localities))
+        elif target_limit <= 50:
+            max_shards = min(5, len(localities))
+        elif target_limit <= 100:
+            max_shards = min(8, len(localities))
+        else:
+            max_shards = len(localities)
         shards = localities[:max_shards]
 
     per_shard_limit = max(15, min(150, max(1, (target_limit // len(shards)) + 20)))

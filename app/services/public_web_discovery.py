@@ -614,10 +614,24 @@ class PublicWebDiscoveryGateway:
         results: list[dict[str, Any]] = []
         source_dom = _extract_domain(page_url)
         try:
-            resp = self.session.get(page_url, timeout=max(4.5, self.timeout))
-            if not resp.ok:
-                return []
-            soup = BeautifulSoup(resp.text, "html.parser")
+            resp = self.session.get(page_url, timeout=(2.0, min(4.0, self.timeout)), stream=True)
+            try:
+                if not resp.ok:
+                    return []
+                chunks: list[bytes] = []
+                total_b = 0
+                deadline = time.monotonic() + 4.0
+                for chunk in resp.iter_content(chunk_size=16384):
+                    if not chunk:
+                        continue
+                    chunks.append(chunk)
+                    total_b += len(chunk)
+                    if total_b >= 300 * 1024 or time.monotonic() > deadline:
+                        break
+                html_text = b"".join(chunks).decode(resp.encoding or "utf-8", errors="ignore")
+            finally:
+                resp.close()
+            soup = BeautifulSoup(html_text, "html.parser")
             seen_doms: set[str] = {source_dom}
             for a in soup.select("a[href]"):
                 href = a.get("href", "").strip()
@@ -718,9 +732,15 @@ class PublicWebDiscoveryGateway:
                 })
 
         # 2. Dynamically execute live search queries across DuckDuckGo, Bing, and Yahoo India
+        # Hard wall-clock budget prevents discovery from stalling on datacenter IPs
+        discovery_deadline = time.monotonic() + (22.0 if include_seeds else 14.0)
         listicle_candidates: list[str] = []
         for q_idx, q_item in enumerate(queries):
-            if (stop_event and stop_event.is_set()) or len(discovered_candidates) >= max_urls:
+            if (
+                (stop_event and stop_event.is_set())
+                or len(discovered_candidates) >= max_urls
+                or (discovered_candidates and time.monotonic() > discovery_deadline)
+            ):
                 break
             query_str = q_item.get("query", "")
             if not query_str:
@@ -745,7 +765,7 @@ class PublicWebDiscoveryGateway:
                 break
 
             # Engine B: Yahoo India Search (Strong local directory & agency recall)
-            if len(search_hits) < 15:
+            if len(search_hits) < 12 and time.monotonic() <= discovery_deadline:
                 yahoo_hits = self.discover_from_yahoo_india(query_str, max_results=25, listicle_out=listicle_candidates)
                 search_hits.extend(yahoo_hits)
 
@@ -753,9 +773,9 @@ class PublicWebDiscoveryGateway:
                 break
 
             # Engine C: DuckDuckGo HTML & Lite Search
-            if len(search_hits) < 15 and not self._ddg_circuit_broken:
+            if len(search_hits) < 12 and not self._ddg_circuit_broken and time.monotonic() <= discovery_deadline:
                 ddg_hits = self.discover_from_duckduckgo_html(query_str, max_results=20, listicle_out=listicle_candidates)
-                if not ddg_hits and not self._ddg_circuit_broken and not (stop_event and stop_event.is_set()):
+                if not ddg_hits and not self._ddg_circuit_broken and not (stop_event and stop_event.is_set()) and time.monotonic() <= discovery_deadline:
                     ddg_hits = self.discover_from_duckduckgo_lite(query_str, max_results=20, listicle_out=listicle_candidates)
                 search_hits.extend(ddg_hits)
 
@@ -779,10 +799,19 @@ class PublicWebDiscoveryGateway:
 
             time.sleep(0.05)
 
-        # 3. Deep link harvest from discovered listicles / roundups if target limit not yet satisfied
-        if len(discovered_candidates) < max_urls and listicle_candidates and not (stop_event and stop_event.is_set()):
-            for l_url in listicle_candidates[:15]:
-                if (stop_event and stop_event.is_set()) or len(discovered_candidates) >= max_urls:
+        # 3. Deep link harvest from discovered listicles / roundups (capped to 4 fast pages within budget)
+        if (
+            len(discovered_candidates) < max_urls
+            and listicle_candidates
+            and not (stop_event and stop_event.is_set())
+            and time.monotonic() <= discovery_deadline + 6.0
+        ):
+            for l_url in listicle_candidates[:4]:
+                if (
+                    (stop_event and stop_event.is_set())
+                    or len(discovered_candidates) >= max_urls
+                    or time.monotonic() > discovery_deadline + 8.0
+                ):
                     break
                 harvested = self.harvest_listicle_domains(l_url, max_extract=45)
                 for h in harvested:

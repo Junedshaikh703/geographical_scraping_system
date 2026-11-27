@@ -12,7 +12,13 @@ services:
       - key: ALLOWED_ORIGINS
         value: "*"
       - key: CRAWLER_MAX_CONCURRENCY
-        value: "8"
+        value: "12"
+      - key: CRAWLER_MAX_PAGES_PER_DOMAIN
+        value: "2"
+      - key: CRAWLER_TIMEOUT_SECONDS
+        value: "4.0"
+      - key: DISCOVERY_TIMEOUT_SECONDS
+        value: "4.0"
       - key: USE_SUPABASE
         value: "false"
       - key: GEMINI_API_KEY

@@ -24,6 +24,8 @@ from app.services.persistence import get_domain_policy, set_domain_policy
 
 _ROBOTS_CACHE: dict[str, tuple[RobotFileParser | None, float]] = {}
 _ROBOTS_LOCK = threading.RLock()
+_DNS_CACHE: dict[str, tuple[bool, str, float]] = {}
+_DNS_LOCK = threading.RLock()
 _DOMAIN_ACCESS_TIMESTAMPS: dict[str, float] = {}
 _POLITENESS_LOCK = threading.Lock()
 
@@ -89,7 +91,14 @@ def is_safe_public_url(url: str) -> tuple[bool, str]:
         if not SSRF_PROTECTED:
             return True, "Allowed"
 
-        # Resolve hostname to IP to protect against SSRF and DNS rebinding
+        # Resolve hostname to IP to protect against SSRF and DNS rebinding (cached for 10 min)
+        now = time.monotonic()
+        with _DNS_LOCK:
+            cached_dns = _DNS_CACHE.get(hostname)
+            if cached_dns and (now - cached_dns[2]) < 600.0:
+                return cached_dns[0], cached_dns[1]
+
+        result_ok, result_msg = True, "Allowed"
         try:
             addr_info = socket.getaddrinfo(hostname, None)
             ips = [item[4][0] for item in addr_info if item[4]]
@@ -98,24 +107,33 @@ def is_safe_public_url(url: str) -> tuple[bool, str]:
                     ip_obj = ipaddress.ip_address(ip_str)
                     for net in PRIVATE_NETWORKS:
                         if ip_obj in net:
-                            return False, f"Resolved IP {ip_str} falls inside private network {net}. Blocked for SSRF safety."
+                            result_ok = False
+                            result_msg = f"Resolved IP {ip_str} falls inside private network {net}. Blocked for SSRF safety."
+                            break
+                    if not result_ok:
+                        break
                 except ValueError:
-                    return False, f"Invalid IP address format: {ip_str}"
+                    result_ok = False
+                    result_msg = f"Invalid IP address format: {ip_str}"
+                    break
         except Exception:
             # If DNS resolution is unresolvable (e.g. offline sandbox or isolated environment),
             # check that hostname is a standard public domain and not an internal network name.
             if any(hostname == p or hostname.endswith("." + p) for p in ("localhost", "internal", "local", "lan", "home", "corp")):
-                return False, f"Internal domain name blocked: {hostname}"
-            try:
-                ip_obj = ipaddress.ip_address(hostname)
-                for net in PRIVATE_NETWORKS:
-                    if ip_obj in net:
-                        return False, f"Direct private IP blocked: {hostname}"
-            except ValueError:
-                pass
-            return True, "Allowed"
+                result_ok, result_msg = False, f"Internal domain name blocked: {hostname}"
+            else:
+                try:
+                    ip_obj = ipaddress.ip_address(hostname)
+                    for net in PRIVATE_NETWORKS:
+                        if ip_obj in net:
+                            result_ok, result_msg = False, f"Direct private IP blocked: {hostname}"
+                            break
+                except ValueError:
+                    pass
 
-        return True, "Allowed"
+        with _DNS_LOCK:
+            _DNS_CACHE[hostname] = (result_ok, result_msg, now)
+        return result_ok, result_msg
     except Exception as exc:
         return False, f"URL safety check failed: {exc}"
 
@@ -156,13 +174,13 @@ def check_crawl_permission(url: str) -> tuple[bool, str]:
         parser = RobotFileParser()
         robots_url = urljoin(f"{parsed.scheme}://{domain}", "/robots.txt")
         try:
-            resp = requests.get(robots_url, headers=HEADERS, timeout=ROBOTS_TIMEOUT_SECONDS)
+            resp = requests.get(robots_url, headers=HEADERS, timeout=(1.5, ROBOTS_TIMEOUT_SECONDS))
             if resp.status_code >= 400:
                 # 401/403/404 on robots.txt: treat as no explicit path restrictions per RFC 9309
                 parser.parse(["User-agent: *", "Allow: /"])
                 set_domain_policy(domain, f"{resp.status_code}_allowed", "allowed")
             else:
-                parser.parse(resp.text.splitlines())
+                parser.parse(resp.text[:65536].splitlines())
                 crawl_delay = parser.crawl_delay(USER_AGENT) or 0.0
                 set_domain_policy(domain, "parsed", "allowed", crawl_delay=crawl_delay)
         except Exception:
