@@ -55,19 +55,36 @@ const campaignPercentText = document.getElementById("campaignPercentText");
 let campaignPollInterval = null;
 
 async function stopRunningCampaign() {
+  const stopBtn = document.getElementById("btnStopCampaign");
+  if (stopBtn) {
+    stopBtn.disabled = true;
+    stopBtn.textContent = "Stopping...";
+  }
   try {
     await fetch("/api/campaign/stop", { method: "POST" });
-    if (statusBox) statusBox.innerHTML = "⚠️ Cancellation signal sent to autonomous campaign worker...";
+    if (statusBox) {
+      statusBox.className = "status-banner";
+      statusBox.innerHTML = "⏹️ Stopping campaign gracefully and preserving leads collected so far...";
+    }
     const tickerText = document.getElementById("campaignTickerText");
-    if (tickerText) tickerText.textContent = "Halting campaign worker...";
+    if (tickerText) tickerText.textContent = "Halting campaign worker cleanly...";
   } catch (err) {
     console.error("Stop campaign error", err);
+    if (stopBtn) {
+      stopBtn.disabled = false;
+      stopBtn.textContent = "Stop Campaign";
+    }
   }
 }
 window.stopRunningCampaign = stopRunningCampaign;
 
 function startCampaignPolling(city) {
   if (campaignPollInterval) clearInterval(campaignPollInterval);
+  const stopBtn = document.getElementById("btnStopCampaign");
+  if (stopBtn) {
+    stopBtn.disabled = false;
+    stopBtn.textContent = "Stop Campaign";
+  }
   let pollCounter = 0;
   campaignPollInterval = setInterval(async () => {
     try {
@@ -81,14 +98,20 @@ function startCampaignPolling(city) {
         if (campaignCurrentShard) campaignCurrentShard.textContent = st.current_shard || "Sweeping district...";
         if (campaignLeadsCount) campaignLeadsCount.textContent = (st.leads_accumulated || 0).toLocaleString();
 
+        // Immediately reflect live discovered URLs on the dashboard cards
+        if (typeof st.discovered_urls === "number" && st.discovered_urls > 0) {
+          if (quickDiscoveryCount) quickDiscoveryCount.textContent = st.discovered_urls.toLocaleString();
+          if (discoveryCountBadge) discoveryCountBadge.textContent = st.discovered_urls.toLocaleString();
+        }
+
         const tickerText = document.getElementById("campaignTickerText");
         if (tickerText && st.active_message) {
           tickerText.textContent = st.active_message;
         }
 
-        // Progressive database sync every 3 polls
+        // Progressive database sync on poll #1 and every 2 polls so counters & tables update quickly
         pollCounter++;
-        if (pollCounter % 3 === 0) {
+        if (pollCounter === 1 || pollCounter % 2 === 0) {
           await loadLocationData();
         }
 
@@ -99,18 +122,32 @@ function startCampaignPolling(city) {
             submitButton.disabled = false;
             submitButton.innerHTML = `⚡ Start Geographical Scrape for <span id="submitCityName">${escapeHtml(activeCity)}</span>`;
           }
+          if (stopBtn) {
+            stopBtn.disabled = false;
+            stopBtn.textContent = "Stop Campaign";
+          }
           const webhookRes = st.webhook_delivery_results || [];
           const webhookBadge = webhookRes.length > 0
             ? `<br/>📡 <strong>Webhook Batch Delivery:</strong> ${webhookRes.length} batch(es) dispatched. Status: ${webhookRes.every(r => r.delivered) ? '✅ 2xx Delivered' : '⚠️ Non-2xx/Failed'}`
             : '';
           if (statusBox) {
-            statusBox.className = "status-banner success";
-            statusBox.innerHTML = `✅ <strong>Autonomous Campaign Completed for ${escapeHtml(city || activeCity)}!</strong> Extracted ${st.leads_accumulated} verified leads across ${st.total_shards} commercial hubs.${webhookBadge}`;
+            if (st.status === "stopped") {
+              statusBox.className = "status-banner";
+              statusBox.innerHTML = `⏹️ <strong>Campaign Stopped for ${escapeHtml(city || activeCity)}.</strong> Preserved ${st.leads_accumulated || 0} verified leads collected before stopping.${webhookBadge}`;
+            } else if (st.status === "error") {
+              statusBox.className = "status-banner error";
+              statusBox.innerHTML = `❌ <strong>Campaign Error for ${escapeHtml(city || activeCity)}:</strong> ${escapeHtml(st.error || st.active_message || "Unexpected error")}`;
+            } else {
+              statusBox.className = "status-banner success";
+              statusBox.innerHTML = `✅ <strong>Autonomous Campaign Completed for ${escapeHtml(city || activeCity)}!</strong> Extracted ${st.leads_accumulated} verified leads across ${st.total_shards} commercial hubs.${webhookBadge}`;
+            }
           }
-          if (campaignProgressBar) campaignProgressBar.style.width = "100%";
-          if (campaignPercentText) campaignPercentText.textContent = "100%";
+          if (st.status === "completed") {
+            if (campaignProgressBar) campaignProgressBar.style.width = "100%";
+            if (campaignPercentText) campaignPercentText.textContent = "100%";
+          }
           if (tickerText) {
-            tickerText.textContent = st.active_message || `Campaign finished: ${st.leads_accumulated} leads collected.`;
+            tickerText.textContent = st.active_message || `Campaign ${st.status}: ${st.leads_accumulated} leads collected.`;
           }
           await loadLocationData();
           await fetchTabDataset(currentActiveTab);

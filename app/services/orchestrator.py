@@ -4,7 +4,7 @@ from __future__ import annotations
 import threading
 import time
 import uuid
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from datetime import datetime, timezone
 from typing import Any, Callable, Optional
 
@@ -132,15 +132,23 @@ def execute_autonomous_run(
         discovery_kwargs["include_seeds"] = False
     if exclude_domains:
         discovery_kwargs["exclude_domains"] = exclude_domains
+    if stop_event is not None:
+        discovery_kwargs["stop_event"] = stop_event
 
     discovered_urls = gateway.run_discovery(queries, **discovery_kwargs)
     METRICS_COLLECTOR.record_stage_timing("discovery", (time.perf_counter() - t_disc0) * 1000.0)
     if stop_event and stop_event.is_set():
+        update_research_run(
+            run_id=run_id,
+            execution_status="stopped",
+            completed_at=datetime.now(timezone.utc).isoformat(),
+            urls_discovered=len(discovered_urls),
+        )
         return {
             "run_id": run_id,
             "requested_city": clean_city,
             "requested_category": clean_category,
-            "discovered": 0,
+            "discovered": len(discovered_urls),
             "qualified": 0,
             "total_qualified": 0,
             "leads_with_phone": 0,
@@ -358,16 +366,16 @@ def execute_autonomous_run(
                 1 for b in identified_businesses if (not phone_required or bool(b.get("phone")))
             )
 
-            # Micro-batch stream newly verified leads (every 5 leads) so UI counters climb without 1-by-1 fsync overhead
+            # Micro-batch stream newly verified leads so UI counters climb smoothly in real time
+            batch_flush_size = 2 if trigger_type == "campaign_shard" else 5
             if (
-                trigger_type != "campaign_shard"
-                and qualifying_so_far <= limit
+                qualifying_so_far <= limit
                 and not (stop_event and stop_event.is_set())
                 and not any(d in root_url for d in ("example.", "agency1.in"))
             ):
                 if not phone_required or bool(validated_record.get("phone")):
                     pending_stream_buffer.append(validated_record)
-                    if len(pending_stream_buffer) >= 5 or qualifying_so_far >= limit:
+                    if len(pending_stream_buffer) >= batch_flush_size or qualifying_so_far >= limit:
                         save_companies_batch(list(pending_stream_buffer))
                         pending_stream_buffer.clear()
 
@@ -395,49 +403,77 @@ def execute_autonomous_run(
         }
 
     def _crawl_worker(url: str) -> dict[str, Any]:
+        if stop_event is not None and stop_event.is_set():
+            return {
+                "root_url": url,
+                "domain": "",
+                "crawled_pages": [],
+                "status": "stopped",
+                "error": "Cancelled by operator",
+                "combined_text": "",
+                "page_titles": [],
+            }
         t_cw0 = time.perf_counter()
-        res = crawl_website(url)
+        res = crawl_website(url, stop_event=stop_event) if stop_event is not None else crawl_website(url)
         METRICS_COLLECTOR.record_stage_timing("crawl_single", (time.perf_counter() - t_cw0) * 1000.0)
         return res
 
     t_crawl_phase0 = time.perf_counter()
-    concurrency = min(32, max(8, len(urls_to_crawl) // 2)) if urls_to_crawl else 1
+    max_allowed_workers = max(1, int(CRAWLER_MAX_CONCURRENCY))
+    concurrency = min(max_allowed_workers, max(4, len(urls_to_crawl) // 2)) if urls_to_crawl else 1
     print(f"[orchestrator] Crawling & extracting {len(urls_to_crawl)} websites in parallel (concurrency={concurrency})...", flush=True)
-    if concurrency > 1:
-        with ThreadPoolExecutor(max_workers=concurrency) as executor:
+    if concurrency > 1 and urls_to_crawl:
+        executor = ThreadPoolExecutor(max_workers=concurrency)
+        stopped_or_limit_hit = False
+        try:
             futures = {executor.submit(_crawl_worker, u): idx for idx, u in enumerate(urls_to_crawl)}
-            for fut in as_completed(futures):
-                if stop_event and stop_event.is_set():
-                    for pending_fut in futures:
+            pending = set(futures.keys())
+            while pending:
+                if stop_event is not None and stop_event.is_set():
+                    stopped_or_limit_hit = True
+                    for pending_fut in pending:
                         pending_fut.cancel()
                     break
-                idx = futures[fut]
-                try:
-                    res = fut.result()
-                except Exception:
-                    continue
-                crawled_results[idx] = res
-                completed_crawl_tasks += 1
-                _process_crawled_website(idx, res)
-                qualifying_now = sum(
-                    1 for b in identified_businesses if (not phone_required or bool(b.get("phone")))
-                )
-                if step_callback:
-                    step_callback({
-                        "stage": "crawling",
-                        "crawled": completed_crawl_tasks,
-                        "total": len(urls_to_crawl),
-                        "domain": res.get("domain", ""),
-                        "status": res.get("status", "completed"),
-                        "verified_count": qualifying_now,
-                    })
-                if qualifying_now >= limit:
-                    for pending_fut in futures:
-                        pending_fut.cancel()
+
+                done, pending = wait(pending, timeout=0.35, return_when=FIRST_COMPLETED)
+                for fut in done:
+                    if stop_event is not None and stop_event.is_set():
+                        stopped_or_limit_hit = True
+                        break
+                    idx = futures[fut]
+                    try:
+                        res = fut.result()
+                    except Exception:
+                        continue
+                    if not isinstance(res, dict):
+                        continue
+                    crawled_results[idx] = res
+                    completed_crawl_tasks += 1
+                    _process_crawled_website(idx, res)
+                    qualifying_now = sum(
+                        1 for b in identified_businesses if (not phone_required or bool(b.get("phone")))
+                    )
+                    if step_callback:
+                        step_callback({
+                            "stage": "crawling",
+                            "crawled": completed_crawl_tasks,
+                            "total": len(urls_to_crawl),
+                            "domain": res.get("domain", ""),
+                            "status": res.get("status", "completed"),
+                            "verified_count": qualifying_now,
+                        })
+                    if qualifying_now >= limit:
+                        stopped_or_limit_hit = True
+                        for pending_fut in pending:
+                            pending_fut.cancel()
+                        break
+                if stopped_or_limit_hit:
                     break
+        finally:
+            executor.shutdown(wait=not stopped_or_limit_hit, cancel_futures=True)
     else:
         for idx, u in enumerate(urls_to_crawl):
-            if stop_event and stop_event.is_set():
+            if stop_event is not None and stop_event.is_set():
                 break
             res = _crawl_worker(u)
             crawled_results[idx] = res
@@ -458,7 +494,7 @@ def execute_autonomous_run(
             if qualifying_now >= limit:
                 break
 
-    if pending_stream_buffer and trigger_type != "campaign_shard":
+    if pending_stream_buffer:
         save_companies_batch(list(pending_stream_buffer))
         pending_stream_buffer.clear()
 
@@ -601,18 +637,23 @@ def execute_autonomous_run(
 
     duration = round(time.monotonic() - start_time, 2)
     METRICS_COLLECTOR.record_stage_timing("total_run", (time.monotonic() - start_time) * 1000.0)
+    was_run_cancelled = bool(stop_event and stop_event.is_set())
     update_research_run(
         run_id=run_id,
-        execution_status="completed",
+        execution_status="stopped" if was_run_cancelled else "completed",
         completed_at=datetime.now(timezone.utc).isoformat(),
         businesses_identified=len(canonical_leads),
         businesses_validated=len(final_leads),
         export_location=export_path,
     )
-    save_checkpoint(run_id, "completed", checkpoint_data={"duration_seconds": duration, "leads_exported": len(final_leads), "leads_with_phone": len(phone_leads)})
+    save_checkpoint(
+        run_id,
+        "stopped" if was_run_cancelled else "completed",
+        checkpoint_data={"duration_seconds": duration, "leads_exported": len(final_leads), "leads_with_phone": len(phone_leads)},
+    )
 
     print(
-        f"[orchestrator] Run {run_id} completed in {duration}s: "
+        f"[orchestrator] Run {run_id} {'stopped' if was_run_cancelled else 'completed'} in {duration}s: "
         f"{len(final_leads)} verified businesses ({len(phone_leads)} with phone) exported to {export_path}, "
         f"{len(evaluated_discovery)} discovery candidates exported to {discovery_export_path}.",
         flush=True,
@@ -625,30 +666,31 @@ def execute_autonomous_run(
             k: v for k, v in lead.items() if not k.startswith("_") and k != "evidence_items"
         })
 
-    # Trigger automated CRM push for active subscribers of this city
-    try:
-        from app.services.crm_service import trigger_auto_crm_sync
-        trigger_auto_crm_sync(city=clean_city, leads=public_leads, run_id=run_id)
-    except Exception as exc:
-        print(f"[orchestrator] CRM auto-sync dispatch notice: {exc}", flush=True)
-
-    # Webhook Streaming & Batch Pipeline Dispatch
+    # Trigger automated CRM push & webhook batch pipeline only for top-level non-cancelled runs
     webhook_delivery_results = []
-    try:
-        from app.services.webhook_batch_pipeline import WebhookBatchCollector
-        collector = WebhookBatchCollector(
-            webhook_url=webhook_url,
-            batch_size=batch_size,
-            customer_name=f"Autonomous Scraper ({clean_city})",
-        )
-        if collector.webhook_url:
-            for lead in public_leads:
-                collector.add_item(lead)
-            if collector.current_batch:
-                collector.flush()
-            webhook_delivery_results = collector.delivery_results
-    except Exception as exc:
-        print(f"[orchestrator] Webhook batch pipeline notice: {exc}", flush=True)
+    if trigger_type != "campaign_shard" and not was_run_cancelled:
+        try:
+            from app.services.crm_service import trigger_auto_crm_sync
+            trigger_auto_crm_sync(city=clean_city, leads=public_leads, run_id=run_id)
+        except Exception as exc:
+            print(f"[orchestrator] CRM auto-sync dispatch notice: {exc}", flush=True)
+
+        # Webhook Streaming & Batch Pipeline Dispatch
+        try:
+            from app.services.webhook_batch_pipeline import WebhookBatchCollector
+            collector = WebhookBatchCollector(
+                webhook_url=webhook_url,
+                batch_size=batch_size,
+                customer_name=f"Autonomous Scraper ({clean_city})",
+            )
+            if collector.webhook_url:
+                for lead in public_leads:
+                    collector.add_item(lead)
+                if collector.current_batch:
+                    collector.flush()
+                webhook_delivery_results = collector.delivery_results
+        except Exception as exc:
+            print(f"[orchestrator] Webhook batch pipeline notice: {exc}", flush=True)
 
     master_excel = str(DATA_DIR / "companies_leads.xlsx").replace("\\", "/")
 
@@ -739,6 +781,7 @@ def execute_multi_locality_campaign(
     campaign_seen_domains: set[str] = set()
     campaign_deduper = IndexedDeduplicator()
     completed_shards_count = 0
+    live_discovered_high_water = 0
 
     for idx, shard_loc in enumerate(shards):
         if stop_event and stop_event.is_set():
@@ -751,6 +794,7 @@ def execute_multi_locality_campaign(
 
         shard_slice_pct = 100.0 / len(shards)
         shard_base_pct = idx * shard_slice_pct
+        base_discovered_before_shard = len(all_discovery_records)
 
         def _get_unique_accumulated_count() -> int:
             recs = campaign_deduper.get_results()
@@ -759,6 +803,7 @@ def execute_multi_locality_campaign(
             return min(target_limit, len(recs))
 
         def _shard_step_callback(event: dict[str, Any]):
+            nonlocal live_discovered_high_water
             stage = event.get("stage")
             sub_pct = 0.0
             action_text = f"Sweeping {shard_loc}..."
@@ -790,17 +835,28 @@ def execute_multi_locality_campaign(
                 p_num = event.get("phone", "")
                 action_text = f"Verified: {c_name} in {shard_loc} ({p_num or 'Web Only'})"
 
+            if stage in ("discovery_seeds", "discovery_searching", "discovery"):
+                shard_disc_now = int(event.get("discovered_count", 0) or 0)
+                est_total_disc = base_discovered_before_shard + shard_disc_now
+                if est_total_disc > live_discovered_high_water:
+                    live_discovered_high_water = est_total_disc
+                    try:
+                        update_research_run(run_id=campaign_id, urls_discovered=live_discovered_high_water)
+                    except Exception:
+                        pass
+
             current_overall_pct = min(99, int(shard_base_pct + sub_pct))
             current_leads = min(target_limit, _get_unique_accumulated_count() + event.get("verified_count", 0))
 
             if progress_callback:
                 progress_callback({
-                    "status": "running",
+                    "status": "stopping" if (stop_event and stop_event.is_set()) else "running",
                     "campaign_id": campaign_id,
                     "current_shard": shard_loc,
                     "shard_index": shard_num,
                     "total_shards": len(shards),
                     "leads_accumulated": current_leads,
+                    "discovered_urls_count": live_discovered_high_water,
                     "percent_complete": max(1, current_overall_pct),
                     "active_message": action_text,
                 })
@@ -989,40 +1045,47 @@ def execute_multi_locality_campaign(
         except Exception:
             pass
 
+    # Webhook Streaming & Batch Pipeline Dispatch (skip if operator explicitly cancelled the campaign)
+    webhook_delivery_results = []
+    if not was_cancelled and public_leads:
+        try:
+            from app.services.webhook_batch_pipeline import WebhookBatchCollector
+            collector = WebhookBatchCollector(
+                webhook_url=webhook_url,
+                batch_size=batch_size,
+                customer_name=f"Campaign ({clean_city})",
+            )
+            if collector.webhook_url:
+                for lead in public_leads:
+                    collector.add_item(lead)
+                if collector.current_batch:
+                    collector.flush()
+                webhook_delivery_results = collector.delivery_results
+        except Exception as exc:
+            print(f"[orchestrator] Webhook campaign batch pipeline notice: {exc}", flush=True)
+
+    final_discovered_total = max(live_discovered_high_water, len(all_discovery_records), len(public_leads))
     if progress_callback:
         progress_callback({
-            "status": "completed",
+            "status": "stopped" if was_cancelled else "completed",
             "campaign_id": campaign_id,
             "leads_accumulated": len(public_leads),
-            "percent_complete": 100,
+            "discovered_urls_count": final_discovered_total,
+            "percent_complete": min(99, int((completed_shards_count / max(1, len(shards))) * 100)) if was_cancelled else 100,
             "shards_completed": completed_shards_count,
             "total_shards": len(shards),
-            "active_message": f"Campaign finished: {len(public_leads)} verified leads extracted across {completed_shards_count} commercial hubs.",
+            "active_message": (
+                f"Campaign stopped by operator: {len(public_leads)} verified leads preserved across {completed_shards_count} hub(s)."
+                if was_cancelled
+                else f"Campaign finished: {len(public_leads)} verified leads extracted across {completed_shards_count} commercial hubs."
+            ),
         })
-
-    # Webhook Streaming & Batch Pipeline Dispatch
-    webhook_delivery_results = []
-    try:
-        from app.services.webhook_batch_pipeline import WebhookBatchCollector
-        collector = WebhookBatchCollector(
-            webhook_url=webhook_url,
-            batch_size=batch_size,
-            customer_name=f"Campaign ({clean_city})",
-        )
-        if collector.webhook_url:
-            for lead in public_leads:
-                collector.add_item(lead)
-            if collector.current_batch:
-                collector.flush()
-            webhook_delivery_results = collector.delivery_results
-    except Exception as exc:
-        print(f"[orchestrator] Webhook campaign batch pipeline notice: {exc}", flush=True)
 
     return {
         "run_id": campaign_id,
         "requested_city": clean_city,
         "requested_category": clean_category,
-        "discovered": max(len(all_discovery_records), len(public_leads)),
+        "discovered": final_discovered_total,
         "qualified": len(public_leads),
         "total_qualified": total_qualified_count,
         "leads_with_phone": len(phone_leads),

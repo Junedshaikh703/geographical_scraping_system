@@ -121,6 +121,7 @@ class CrawledPage:
 def crawl_website(
     start_url: str,
     max_pages: int = CRAWLER_MAX_PAGES_PER_DOMAIN,
+    stop_event: Any = None,
 ) -> dict[str, Any]:
     """Crawl permitted company website pages starting at homepage and following business links."""
     start_norm = normalize_url(start_url)
@@ -142,6 +143,11 @@ def crawl_website(
     pages_crawled = 0
 
     while queue and pages_crawled < max_pages:
+        if stop_event is not None and stop_event.is_set():
+            if pages_crawled == 0:
+                result["status"] = "stopped"
+                result["error"] = "Cancelled by operator"
+            break
         current_url, page_type, depth = queue.pop(0)
         if current_url in visited_urls:
             continue

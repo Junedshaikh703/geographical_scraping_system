@@ -691,6 +691,7 @@ class PublicWebDiscoveryGateway:
         step_callback: Optional[Callable[[dict[str, Any]], None]] = None,
         include_seeds: bool = True,
         exclude_domains: Optional[set[str]] = None,
+        stop_event: Optional[Any] = None,
     ) -> list[dict[str, Any]]:
         """
         Execute discovery across verified regional registries and dynamic multi-engine live search queries.
@@ -700,7 +701,7 @@ class PublicWebDiscoveryGateway:
         seen_domains: set[str] = set(exclude_domains) if exclude_domains else set()
 
         # 1. Add verified regional businesses from the registry (only when include_seeds is True)
-        if city and include_seeds:
+        if city and include_seeds and not (stop_event and stop_event.is_set()):
             seed_hits = self.discover_from_curated_seeds(city, category)
             for hit in seed_hits:
                 dom = hit["domain"]
@@ -719,7 +720,7 @@ class PublicWebDiscoveryGateway:
         # 2. Dynamically execute live search queries across DuckDuckGo, Bing, and Yahoo India
         listicle_candidates: list[str] = []
         for q_idx, q_item in enumerate(queries):
-            if len(discovered_candidates) >= max_urls:
+            if (stop_event and stop_event.is_set()) or len(discovered_candidates) >= max_urls:
                 break
             query_str = q_item.get("query", "")
             if not query_str:
@@ -740,15 +741,21 @@ class PublicWebDiscoveryGateway:
             bing_hits = self.discover_from_bing_html(query_str, max_results=25, listicle_out=listicle_candidates)
             search_hits.extend(bing_hits)
 
+            if stop_event and stop_event.is_set():
+                break
+
             # Engine B: Yahoo India Search (Strong local directory & agency recall)
             if len(search_hits) < 15:
                 yahoo_hits = self.discover_from_yahoo_india(query_str, max_results=25, listicle_out=listicle_candidates)
                 search_hits.extend(yahoo_hits)
 
+            if stop_event and stop_event.is_set():
+                break
+
             # Engine C: DuckDuckGo HTML & Lite Search
             if len(search_hits) < 15 and not self._ddg_circuit_broken:
                 ddg_hits = self.discover_from_duckduckgo_html(query_str, max_results=20, listicle_out=listicle_candidates)
-                if not ddg_hits and not self._ddg_circuit_broken:
+                if not ddg_hits and not self._ddg_circuit_broken and not (stop_event and stop_event.is_set()):
                     ddg_hits = self.discover_from_duckduckgo_lite(query_str, max_results=20, listicle_out=listicle_candidates)
                 search_hits.extend(ddg_hits)
 
@@ -761,12 +768,21 @@ class PublicWebDiscoveryGateway:
                 if len(discovered_candidates) >= max_urls:
                     break
 
+            if step_callback:
+                step_callback({
+                    "stage": "discovery_searching",
+                    "query": query_str,
+                    "query_index": q_idx + 1,
+                    "total_queries": len(queries),
+                    "discovered_count": len(discovered_candidates),
+                })
+
             time.sleep(0.05)
 
         # 3. Deep link harvest from discovered listicles / roundups if target limit not yet satisfied
-        if len(discovered_candidates) < max_urls and listicle_candidates:
+        if len(discovered_candidates) < max_urls and listicle_candidates and not (stop_event and stop_event.is_set()):
             for l_url in listicle_candidates[:15]:
-                if len(discovered_candidates) >= max_urls:
+                if (stop_event and stop_event.is_set()) or len(discovered_candidates) >= max_urls:
                     break
                 harvested = self.harvest_listicle_domains(l_url, max_extract=45)
                 for h in harvested:

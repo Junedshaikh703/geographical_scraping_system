@@ -107,6 +107,7 @@ class AutonomousScraperEngine:
                 "shard_index": 0,
                 "total_shards": 0,
                 "leads_accumulated": 0,
+                "discovered_urls": 0,
                 "percent_complete": 1,
                 "active_message": f"Initializing sweep across {city} commercial clusters...",
                 "status": "running",
@@ -122,15 +123,20 @@ class AutonomousScraperEngine:
                 def _on_progress(prog: dict[str, Any]):
                     with self._campaign_lock:
                         leads_acc = prog.get("leads_accumulated", prog.get("leads_collected", self._campaign_status["leads_accumulated"]))
+                        disc_acc = prog.get("discovered_urls_count", self._campaign_status.get("discovered_urls", 0))
                         act_msg = prog.get("active_message", self._campaign_status.get("active_message", ""))
+                        next_status = prog.get("status", "running")
+                        if self._campaign_stop_event.is_set() and next_status == "running":
+                            next_status = "stopping"
                         self._campaign_status.update({
                             "current_shard": prog.get("current_shard", self._campaign_status["current_shard"]),
                             "shard_index": prog.get("shard_index", self._campaign_status["shard_index"]),
                             "total_shards": prog.get("total_shards", self._campaign_status["total_shards"]),
                             "leads_accumulated": leads_acc,
+                            "discovered_urls": max(int(self._campaign_status.get("discovered_urls", 0)), int(disc_acc or 0)),
                             "percent_complete": prog.get("percent_complete", self._campaign_status["percent_complete"]),
                             "active_message": act_msg,
-                            "status": prog.get("status", "running"),
+                            "status": next_status,
                         })
                         if act_msg:
                             if not self._campaign_status["recent_activity"] or act_msg != self._campaign_status["recent_activity"][-1]:
@@ -152,14 +158,23 @@ class AutonomousScraperEngine:
                         webhook_url=webhook_url,
                         batch_size=batch_size,
                     )
+                    was_stopped = self._campaign_stop_event.is_set()
                     with self._campaign_lock:
                         self._campaign_status["is_active"] = False
-                        self._campaign_status["status"] = "completed"
+                        self._campaign_status["status"] = "stopped" if was_stopped else "completed"
                         self._campaign_status["completed_at"] = datetime.now(timezone.utc).isoformat()
-                        self._campaign_status["percent_complete"] = 100
+                        if not was_stopped:
+                            self._campaign_status["percent_complete"] = 100
                         self._campaign_status["leads_accumulated"] = res.get("qualified", 0)
+                        self._campaign_status["discovered_urls"] = max(
+                            int(self._campaign_status.get("discovered_urls", 0)),
+                            int(res.get("discovered", 0) or 0),
+                        )
                         self._campaign_status["webhook_delivery_results"] = res.get("webhook_delivery_results", [])
-                        fin_msg = f"Campaign finished: {res.get('qualified', 0)} qualified ({res.get('leads_with_phone', 0)} with phone) in {res.get('duration_seconds', 0)}s"
+                        if was_stopped:
+                            fin_msg = f"Campaign stopped by operator: {res.get('qualified', 0)} qualified ({res.get('leads_with_phone', 0)} with phone) preserved in {res.get('duration_seconds', 0)}s"
+                        else:
+                            fin_msg = f"Campaign finished: {res.get('qualified', 0)} qualified ({res.get('leads_with_phone', 0)} with phone) in {res.get('duration_seconds', 0)}s"
                         self._campaign_status["active_message"] = fin_msg
                         self._campaign_status["recent_activity"].append(fin_msg)
                 except Exception as exc:
@@ -186,6 +201,7 @@ class AutonomousScraperEngine:
                 return False
             self._campaign_stop_event.set()
             self._campaign_status["status"] = "stopping"
+            self._campaign_status["active_message"] = "Stopping campaign gracefully and preserving collected leads..."
             self._campaign_status["recent_activity"].append("Campaign cancellation signal sent.")
             return True
 

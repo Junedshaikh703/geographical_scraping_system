@@ -420,21 +420,26 @@ def get_database_counts(city: str = "", run_id: str = ""):
         clean_city = city.strip()
         clean_run_id = run_id.strip()
         if clean_run_id:
+            shard_pattern = f"{clean_run_id}_%"
             phone_count = conn.execute(
-                "SELECT COUNT(*) FROM companies WHERE phone IS NOT NULL AND phone != '' AND run_id = ?",
-                (clean_run_id,),
+                "SELECT COUNT(*) FROM companies WHERE phone IS NOT NULL AND phone != '' AND (run_id = ? OR run_id LIKE ?)",
+                (clean_run_id, shard_pattern),
             ).fetchone()[0]
             qualified_count = conn.execute(
-                "SELECT COUNT(*) FROM companies WHERE run_id = ?",
-                (clean_run_id,),
+                "SELECT COUNT(*) FROM companies WHERE (run_id = ? OR run_id LIKE ?)",
+                (clean_run_id, shard_pattern),
             ).fetchone()[0]
             run_row = conn.execute(
                 "SELECT urls_discovered FROM research_runs WHERE run_id = ?",
                 (clean_run_id,),
             ).fetchone()
-            discovery_count = int(run_row[0]) if (run_row and run_row[0]) else qualified_count
-            if discovery_count < qualified_count:
-                discovery_count = qualified_count
+            shard_sum_row = conn.execute(
+                "SELECT COALESCE(SUM(urls_discovered), 0) FROM research_runs WHERE run_id LIKE ?",
+                (shard_pattern,),
+            ).fetchone()
+            parent_disc = int(run_row[0]) if (run_row and run_row[0]) else 0
+            shard_disc = int(shard_sum_row[0]) if (shard_sum_row and shard_sum_row[0]) else 0
+            discovery_count = max(parent_disc, shard_disc, qualified_count)
         elif clean_city:
             phone_count = conn.execute(
                 "SELECT COUNT(*) FROM companies WHERE phone IS NOT NULL AND phone != '' AND LOWER(city) = LOWER(?)",
@@ -494,8 +499,8 @@ def get_database_qualified(
         clean_run_id = run_id.strip()
         if clean_run_id:
             rows = conn.execute(
-                "SELECT * FROM companies WHERE run_id = ? ORDER BY (phone != '') DESC, updated_at DESC LIMIT ?",
-                (clean_run_id, int_limit),
+                "SELECT * FROM companies WHERE (run_id = ? OR run_id LIKE ?) ORDER BY (phone != '') DESC, updated_at DESC LIMIT ?",
+                (clean_run_id, f"{clean_run_id}_%", int_limit),
             ).fetchall()
         elif clean_city:
             rows = conn.execute(

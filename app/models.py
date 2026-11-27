@@ -84,6 +84,7 @@ class CampaignStatusResponse(BaseModel):
     shard_index: int = 0
     total_shards: int = 0
     leads_accumulated: int = 0
+    discovered_urls: int = 0
     percent_complete: int = 0
     active_message: str = ""
     status: str = "idle"

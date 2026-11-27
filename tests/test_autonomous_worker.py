@@ -118,6 +118,73 @@ class TestAutonomousWorker(unittest.TestCase):
         self.assertGreater(len(res["campaign_shards"]), 0)
         self.assertGreater(res["qualified"], 0)
 
+    def test_mid_campaign_stop_and_live_discovered_counts(self):
+        import tempfile
+        import threading
+        import time
+        from pathlib import Path
+        from unittest.mock import patch
+        from app.services import exporter as exp_mod, persistence as pers_mod
+        from app.services.orchestrator import execute_multi_locality_campaign
+
+        stop_evt = threading.Event()
+        seen_progress = []
+
+        def _slow_shard_run(**kwargs):
+            cb = kwargs.get("step_callback")
+            if cb:
+                cb({"stage": "discovery_seeds", "discovered_count": 23})
+                cb({"stage": "discovery", "discovered_count": 35})
+            # Simulate operator clicking Stop Campaign during shard 1
+            stop_evt.set()
+            return {
+                "discovered": 35,
+                "qualified": 1,
+                "leads_with_phone": 1,
+                "leads": [
+                    {
+                        "company_name": "MidStop Digital",
+                        "website": "https://example.midstop.in",
+                        "phone": "+919437100099",
+                        "city": "Bhubaneswar",
+                        "lead_quality_score": 88,
+                    }
+                ],
+                "discovery_data": [
+                    {"url": "https://example.midstop.in", "domain": "example.midstop.in"}
+                ],
+            }
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_db = str(Path(tmpdir) / "camp_stop.db")
+            pers_mod.init_db(tmp_db)
+            with (
+                patch("app.services.orchestrator.create_research_run", lambda **kw: pers_mod.create_research_run(db_path=tmp_db, **kw)),
+                patch("app.services.orchestrator.update_research_run", lambda run_id, **kw: pers_mod.update_research_run(run_id, db_path=tmp_db, **kw)),
+                patch("app.services.orchestrator.save_companies_batch", lambda items: pers_mod.save_companies_batch(items, db_path=tmp_db)),
+                patch("app.services.orchestrator.export_csv", lambda leads, fn: exp_mod.export_csv(leads, str(Path(tmpdir) / fn))),
+                patch("app.services.orchestrator.export_discovery_csv", lambda recs, fn: exp_mod.export_discovery_csv(recs, str(Path(tmpdir) / fn))),
+                patch("app.services.orchestrator.execute_autonomous_run", side_effect=_slow_shard_run),
+            ):
+                t0 = time.monotonic()
+                res = execute_multi_locality_campaign(
+                    city="Bhubaneswar",
+                    category="Digital Marketing",
+                    target_limit=20,
+                    phone_required=True,
+                    progress_callback=seen_progress.append,
+                    stop_event=stop_evt,
+                )
+                elapsed = time.monotonic() - t0
+                run_row = pers_mod.get_research_run(res["run_id"], db_path=tmp_db)
+
+        self.assertLess(elapsed, 2.0, "Mid-campaign stop should return quickly without hanging")
+        self.assertEqual(run_row["execution_status"], "stopped")
+        self.assertEqual(seen_progress[-1]["status"], "stopped")
+        self.assertGreaterEqual(max(p.get("discovered_urls_count", 0) for p in seen_progress), 35)
+        self.assertEqual(len(res["campaign_shards"]), 1, "Should stop immediately after shard 1 without running shard 2..8")
+        self.assertEqual(res["qualified"], 1, "Leads collected before stopping should be preserved")
+
 
 if __name__ == "__main__":
     unittest.main()

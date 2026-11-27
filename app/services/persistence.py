@@ -948,8 +948,9 @@ def get_companies_with_phone(
                 query += " AND LOWER(state) = LOWER(?)"
                 params.append(state.strip())
             if run_id.strip():
-                query += " AND run_id = ?"
-                params.append(run_id.strip())
+                clean_rid = run_id.strip()
+                query += " AND (run_id = ? OR run_id LIKE ?)"
+                params.extend([clean_rid, f"{clean_rid}_%"])
             query += " ORDER BY updated_at DESC LIMIT ?"
             params.append(limit)
             rows = conn.execute(query, params).fetchall()
